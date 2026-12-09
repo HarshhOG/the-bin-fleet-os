@@ -755,3 +755,197 @@ def test_11_timezone_offset_persistence_and_sla_cutoff_boundaries(client):
     breach = next(b for b in t3_detail["sla_breaches"] if b["breach_type"] == "UNLOADING_SLA")
     assert datetime.fromisoformat(breach["expected_by_at"]) == datetime(2027, 1, 10, 21, 15, 0, tzinfo=timezone.utc)
     assert breach["hours_delayed"] == 2.0
+
+
+def test_12_vendor_statement_date_boundary_and_timezone_filtering(client):
+    from app.models.finance import FinancialObligation, VendorLedger
+
+    c, Session = client
+    acc_tok, acc_user = _login(c, "accounts@thebin.in")
+    ist = timezone(timedelta(hours=5, minutes=30))
+
+    with Session() as db:
+        tenant_id = db.query(Tenant).first().id
+        vendor = Vendor(
+            tenant_id=tenant_id,
+            vendor_code="VND-STM",
+            business_name="Boundary Statement Logistics",
+            contact_phone="9876501234",
+            opening_balance=Decimal("0.00"),
+            status="ACTIVE",
+        )
+        db.add(vendor)
+        db.flush()
+        vid = vendor.id
+        uid = acc_user["id"]
+
+        obls = [
+            # 1) Strictly before 2026-12-01T00:00:00Z -> included in old_unpaid_bills
+            FinancialObligation(
+                tenant_id=tenant_id,
+                obligation_code="OBL-STM-001",
+                queue_type="VENDOR_PAYABLE",
+                obligation_type="VENDOR_BILL",
+                direction="PAYABLE",
+                party_type="VENDOR",
+                party_id=vid,
+                source_entity_type="MANUAL",
+                source_entity_id="src-1",
+                vendor_id=vid,
+                amount_due=Decimal("1000.00"),
+                amount_settled=Decimal("0.00"),
+                outstanding_amount=Decimal("1000.00"),
+                status="OPEN",
+                created_at=datetime(2026, 11, 30, 23, 59, 59, tzinfo=timezone.utc),
+            ),
+            # 2) +05:30 timestamp on Dec 1 local time (2026-11-30 20:30:00 UTC) -> still before Dec 1 UTC
+            FinancialObligation(
+                tenant_id=tenant_id,
+                obligation_code="OBL-STM-002",
+                queue_type="VENDOR_PAYABLE",
+                obligation_type="VENDOR_BILL",
+                direction="PAYABLE",
+                party_type="VENDOR",
+                party_id=vid,
+                source_entity_type="MANUAL",
+                source_entity_id="src-2",
+                vendor_id=vid,
+                amount_due=Decimal("800.00"),
+                amount_settled=Decimal("300.00"),
+                outstanding_amount=Decimal("500.00"),
+                status="PARTIALLY_SETTLED",
+                created_at=datetime(2026, 12, 1, 2, 0, 0, tzinfo=ist),
+            ),
+            # 3) Exact period_start midnight UTC -> in-period, NOT old_unpaid_bills
+            FinancialObligation(
+                tenant_id=tenant_id,
+                obligation_code="OBL-STM-003",
+                queue_type="VENDOR_PAYABLE",
+                obligation_type="VENDOR_BILL",
+                direction="PAYABLE",
+                party_type="VENDOR",
+                party_id=vid,
+                source_entity_type="MANUAL",
+                source_entity_id="src-3",
+                vendor_id=vid,
+                amount_due=Decimal("750.00"),
+                amount_settled=Decimal("0.00"),
+                outstanding_amount=Decimal("750.00"),
+                status="OPEN",
+                created_at=datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc),
+            ),
+            # 4) End of period_end date (2026-12-31 23:59:59 UTC) -> included in open payables, NOT old_unpaid_bills
+            FinancialObligation(
+                tenant_id=tenant_id,
+                obligation_code="OBL-STM-004",
+                queue_type="VENDOR_PAYABLE",
+                obligation_type="VENDOR_BILL",
+                direction="PAYABLE",
+                party_type="VENDOR",
+                party_id=vid,
+                source_entity_type="MANUAL",
+                source_entity_id="src-4",
+                vendor_id=vid,
+                amount_due=Decimal("250.00"),
+                amount_settled=Decimal("0.00"),
+                outstanding_amount=Decimal("250.00"),
+                status="OPEN",
+                created_at=datetime(2026, 12, 31, 23, 59, 59, tzinfo=timezone.utc),
+            ),
+        ]
+        db.add_all(obls)
+
+        ledger_rows = [
+            VendorLedger(
+                tenant_id=tenant_id,
+                vendor_id=vid,
+                entry_date=date(2026, 11, 30),
+                entry_type="APPROVED_TRIP_EXPENSE",
+                reference_type="OBLIGATION",
+                reference_id="src-1",
+                debit_amount=Decimal("0.00"),
+                credit_amount=Decimal("1500.00"),
+                running_balance=Decimal("1500.00"),
+                description="Prior period open bills",
+                created_by=uid,
+                created_at=datetime(2026, 11, 30, 20, 30, 0, tzinfo=timezone.utc),
+            ),
+            VendorLedger(
+                tenant_id=tenant_id,
+                vendor_id=vid,
+                entry_date=date(2026, 12, 1),
+                entry_type="APPROVED_TRIP_EXPENSE",
+                reference_type="OBLIGATION",
+                reference_id="src-3",
+                debit_amount=Decimal("0.00"),
+                credit_amount=Decimal("750.00"),
+                running_balance=Decimal("2250.00"),
+                description="Start date expense",
+                created_by=uid,
+                created_at=datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc),
+            ),
+            VendorLedger(
+                tenant_id=tenant_id,
+                vendor_id=vid,
+                entry_date=date(2026, 12, 31),
+                entry_type="APPROVED_TRIP_EXPENSE",
+                reference_type="OBLIGATION",
+                reference_id="src-4",
+                debit_amount=Decimal("0.00"),
+                credit_amount=Decimal("250.00"),
+                running_balance=Decimal("2500.00"),
+                description="Final date expense",
+                created_by=uid,
+                created_at=datetime(2026, 12, 31, 23, 59, 59, tzinfo=timezone.utc),
+            ),
+            VendorLedger(
+                tenant_id=tenant_id,
+                vendor_id=vid,
+                entry_date=date(2027, 1, 1),
+                entry_type="APPROVED_TRIP_EXPENSE",
+                reference_type="OBLIGATION",
+                reference_id="src-5",
+                debit_amount=Decimal("0.00"),
+                credit_amount=Decimal("999.00"),
+                running_balance=Decimal("3499.00"),
+                description="Next period expense",
+                created_by=uid,
+                created_at=datetime(2027, 1, 1, 0, 0, 0, tzinfo=timezone.utc),
+            ),
+        ]
+        db.add_all(ledger_rows)
+        db.commit()
+
+        # Verify UTC normalization persisted OBL-STM-002 cleanly
+        obl2 = db.query(FinancialObligation).filter_by(obligation_code="OBL-STM-002").one()
+        assert obl2.created_at.tzinfo == timezone.utc
+        assert obl2.created_at == datetime(2026, 11, 30, 20, 30, 0, tzinfo=timezone.utc)
+
+    resp = c.post(
+        "/api/v1/statements/generate",
+        headers=_auth(acc_tok),
+        json={
+            "vendor_id": vid,
+            "statement_type": "VENDOR_PAYABLE",
+            "period_start": "2026-12-01",
+            "period_end": "2026-12-31",
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    sid = resp.json()["id"]
+
+    listed = c.get(f"/api/v1/statements?vendor_id={vid}", headers=_auth(acc_tok)).json()
+    assert len(listed) == 1
+    st = listed[0]
+    assert st["opening_outstanding"] == 1500.0
+    assert st["old_unpaid_bills"] == 1500.0
+    assert st["new_bills"] == 1000.0
+    assert st["net_payable"] == 2500.0
+    assert st["closing_balance"] == 2500.0
+
+    line_dates = [ln["entry_date"] for ln in st["snapshot"]["ledger_lines"]]
+    assert line_dates == ["2026-12-01", "2026-12-31"]
+
+    pdf_resp = c.get(f"/api/v1/statements/{sid}/export?format=pdf", headers=_auth(acc_tok))
+    assert pdf_resp.status_code == 200
+    assert pdf_resp.content[:4] == b"%PDF"
