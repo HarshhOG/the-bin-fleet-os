@@ -9,6 +9,7 @@ from sqlalchemy import create_engine, inspect
 from sqlalchemy.orm import sessionmaker
 
 from app import cli
+import app.bootstrap as bootstrap_module
 from app.bootstrap import ALL_PERMISSIONS, ROLE_MATRIX, bootstrap_production
 from app.core.config import Settings, settings
 from app.core.security import verify_password
@@ -17,7 +18,7 @@ from app.main import app
 from app.models.config import SystemConfigVersion
 from app.models.finance import ExpenseCategory, PaymentMode, TripExpense
 from app.models.fleet import Truck, Vendor
-from app.models.tenant import Employee, Permission, Role, Tenant, User
+from app.models.tenant import Employee, Permission, Role, RolePermission, Tenant, User, UserRole
 from app.models.trip import Trip
 from app.seed import seed_pilot_data
 
@@ -28,6 +29,19 @@ def _alembic_config(db_url: str) -> Config:
     cfg.set_main_option("script_location", str(backend_dir / "alembic"))
     cfg.set_main_option("sqlalchemy.url", db_url)
     return cfg
+
+
+def _assert_bootstrap_tables_empty(db) -> None:
+    assert db.query(Tenant).count() == 0
+    assert db.query(Permission).count() == 0
+    assert db.query(Role).count() == 0
+    assert db.query(RolePermission).count() == 0
+    assert db.query(User).count() == 0
+    assert db.query(UserRole).count() == 0
+    assert db.query(Employee).count() == 0
+    assert db.query(ExpenseCategory).count() == 0
+    assert db.query(PaymentMode).count() == 0
+    assert db.query(SystemConfigVersion).count() == 0
 
 
 def test_production_config_guards_reject_insecure_defaults():
@@ -151,36 +165,37 @@ def test_alembic_upgrade_downgrade_and_production_bootstrap(tmp_path, monkeypatc
 
     Session = sessionmaker(autocommit=False, autoflush=False, bind=engine)
     with Session() as db:
-        with pytest.raises(ValueError, match="demo"):
-            bootstrap_production(
-                db,
-                tenant_code="THEBIN",
-                legal_name="THE BIN Fleet Operations Pvt Ltd",
-                display_name="THE BIN — Fleet OS",
-                admin_email="ops-admin@thebin.example",
-                admin_password="demo1234",
-            )
+        # Invalid passwords leave zero tenant/role/master-data records
+        for bad_pw, pattern in [
+            ("demo1234", "demo"),
+            ("shortpass", "12 characters"),
+            ("123456789012", "weak or demo"),
+        ]:
+            with pytest.raises(ValueError, match=pattern):
+                bootstrap_production(
+                    db,
+                    tenant_code="THEBIN",
+                    legal_name="THE BIN Fleet Operations Pvt Ltd",
+                    display_name="THE BIN — Fleet OS",
+                    admin_email="ops-admin@thebin.example",
+                    admin_password=bad_pw,
+                )
+            _assert_bootstrap_tables_empty(db)
 
-        with pytest.raises(ValueError, match="12 characters"):
-            bootstrap_production(
-                db,
-                tenant_code="THEBIN",
-                legal_name="THE BIN Fleet Operations Pvt Ltd",
-                display_name="THE BIN — Fleet OS",
-                admin_email="ops-admin@thebin.example",
-                admin_password="shortpass",
-            )
+        # Missing or invalid email leaves zero records when initial admin is required
+        for bad_email in [None, "", "not-an-email"]:
+            with pytest.raises(ValueError, match="BOOTSTRAP_ADMIN_EMAIL"):
+                bootstrap_production(
+                    db,
+                    tenant_code="THEBIN",
+                    legal_name="THE BIN Fleet Operations Pvt Ltd",
+                    display_name="THE BIN — Fleet OS",
+                    admin_email=bad_email,
+                    admin_password="StrongFleetProdPass#2026",
+                )
+            _assert_bootstrap_tables_empty(db)
 
-        with pytest.raises(ValueError, match="weak or demo"):
-            bootstrap_production(
-                db,
-                tenant_code="THEBIN",
-                legal_name="THE BIN Fleet Operations Pvt Ltd",
-                display_name="THE BIN — Fleet OS",
-                admin_email="ops-admin@thebin.example",
-                admin_password="123456789012",
-            )
-
+        # Valid bootstrap creates tenant, roles, master data, and admin atomically
         res1 = bootstrap_production(
             db,
             tenant_code="THEBIN",
@@ -194,8 +209,20 @@ def test_alembic_upgrade_downgrade_and_production_bootstrap(tmp_path, monkeypatc
         assert res1["created_tenant"] is True
         assert res1["created_admin"] is True
 
-        # Idempotent re-run does not duplicate tenant or admin
+        # Idempotent re-run does not duplicate tenant or admin (even without password)
         res2 = bootstrap_production(
+            db,
+            tenant_code="THEBIN",
+            legal_name="THE BIN Fleet Operations Pvt Ltd",
+            display_name="THE BIN — Fleet OS",
+            admin_email=None,
+            admin_password=None,
+        )
+        assert res2["created_tenant"] is False
+        assert res2["created_admin"] is False
+        assert res2["admin_user_id"] == res1["admin_user_id"]
+
+        res3 = bootstrap_production(
             db,
             tenant_code="THEBIN",
             legal_name="THE BIN Fleet Operations Pvt Ltd",
@@ -203,8 +230,8 @@ def test_alembic_upgrade_downgrade_and_production_bootstrap(tmp_path, monkeypatc
             admin_email="ops-admin@thebin.example",
             admin_password="StrongFleetProdPass#2026",
         )
-        assert res2["created_tenant"] is False
-        assert res2["created_admin"] is False
+        assert res3["created_tenant"] is False
+        assert res3["created_admin"] is False
 
         assert db.query(Tenant).count() == 1
         assert db.query(Permission).count() == len(ALL_PERMISSIONS)
@@ -232,3 +259,32 @@ def test_alembic_upgrade_downgrade_and_production_bootstrap(tmp_path, monkeypatc
 
     command.upgrade(cfg, "head")
     assert set(Base.metadata.tables.keys()).issubset(set(inspect(engine).get_table_names()))
+
+
+def test_bootstrap_rolls_back_all_records_on_midway_db_failure(tmp_path, monkeypatch):
+    db_file = tmp_path / "rollback_test.db"
+    db_url = f"sqlite:///{db_file}"
+    cfg = _alembic_config(db_url)
+    monkeypatch.setattr(settings, "MIGRATION_DATABASE_URL", db_url)
+    monkeypatch.setattr(settings, "DATABASE_URL", db_url)
+
+    command.upgrade(cfg, "head")
+    engine = create_engine(db_url)
+    Session = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("Simulated mid-bootstrap database error")
+
+    monkeypatch.setattr(bootstrap_module, "seed_default_configs", _boom)
+
+    with Session() as db:
+        with pytest.raises(RuntimeError, match="Simulated mid-bootstrap"):
+            bootstrap_production(
+                db,
+                tenant_code="THEBIN",
+                legal_name="THE BIN Fleet Operations Pvt Ltd",
+                display_name="THE BIN — Fleet OS",
+                admin_email="ops-admin@thebin.example",
+                admin_password="StrongFleetProdPass#2026",
+            )
+        _assert_bootstrap_tables_empty(db)

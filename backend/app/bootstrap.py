@@ -271,6 +271,20 @@ def _validate_bootstrap_password(password: str | None) -> str:
     return cleaned
 
 
+def _validate_non_empty(value: str | None, field_name: str) -> str:
+    cleaned = (value or "").strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} is required")
+    return cleaned
+
+
+def _validate_bootstrap_email(email: str | None) -> str:
+    cleaned = (email or "").strip().lower()
+    if not cleaned or "@" not in cleaned or cleaned.startswith("@") or cleaned.endswith("@"):
+        raise ValueError("BOOTSTRAP_ADMIN_EMAIL is required and must be a valid email address")
+    return cleaned
+
+
 def bootstrap_production(
     db: Session,
     *,
@@ -283,92 +297,111 @@ def bootstrap_production(
     admin_phone: str = "9000000000",
     admin_emp_code: str = "EMP-001",
 ) -> dict:
-    """Idempotently bootstrap system RBAC, config, master data, and an initial admin without demo data."""
-    normalized_tenant_code = tenant_code.strip().upper()
-    if not normalized_tenant_code:
-        raise ValueError("tenant_code is required")
+    """Idempotently bootstrap system RBAC, config, master data, and an initial admin atomically."""
+    # 1. Validate tenant fields before any database reads/writes
+    normalized_tenant_code = _validate_non_empty(tenant_code, "tenant_code").upper()
+    normalized_legal_name = _validate_non_empty(legal_name, "legal_name")
+    normalized_display_name = _validate_non_empty(display_name, "display_name")
 
-    tenant = db.scalar(select(Tenant).where(Tenant.tenant_code == normalized_tenant_code))
-    created_tenant = False
-    if not tenant:
-        tenant = Tenant(
-            tenant_code=normalized_tenant_code,
-            legal_name=legal_name.strip(),
-            display_name=display_name.strip(),
+    # 2. Read-only check to determine if an initial admin must be created
+    existing_tenant = db.scalar(select(Tenant).where(Tenant.tenant_code == normalized_tenant_code))
+    existing_admin: User | None = None
+    if existing_tenant is not None:
+        existing_admin = db.scalar(
+            select(User)
+            .join(UserRole, UserRole.user_id == User.id)
+            .join(Role, Role.id == UserRole.role_id)
+            .where(
+                User.tenant_id == existing_tenant.id,
+                Role.tenant_id == existing_tenant.id,
+                Role.role_code.in_(("SUPER_ADMIN", "ADMIN")),
+            )
+            .limit(1)
         )
-        db.add(tenant)
-        db.flush()
-        created_tenant = True
 
-    _, roles_map = ensure_permissions_and_roles(db, tenant_id=tenant.id)
-    ensure_reference_master_data(db, tenant_id=tenant.id)
-
-    # Check if an admin user already exists for this tenant
-    admin_role_ids = [roles_map["SUPER_ADMIN"].id, roles_map["ADMIN"].id]
-    existing_admin = db.scalar(
-        select(User)
-        .join(UserRole, UserRole.user_id == User.id)
-        .where(User.tenant_id == tenant.id, UserRole.role_id.in_(admin_role_ids))
-        .limit(1)
-    )
-
-    created_admin = False
-    admin_user_id: str | None = existing_admin.id if existing_admin else None
-    if not existing_admin:
-        if not admin_email or not admin_email.strip():
-            raise ValueError("BOOTSTRAP_ADMIN_EMAIL is required when creating the initial admin user")
+    # 3. Validate admin credentials before creating or flushing any records
+    normalized_email: str | None = None
+    validated_password: str | None = None
+    normalized_admin_name = (admin_name or "").strip() or "Fleet OS Administrator"
+    normalized_admin_phone = (admin_phone or "").strip() or "9000000000"
+    normalized_emp_code = (admin_emp_code or "").strip() or "EMP-001"
+    if existing_admin is None:
+        normalized_email = _validate_bootstrap_email(admin_email)
         validated_password = _validate_bootstrap_password(admin_password)
-        normalized_email = admin_email.strip().lower()
 
-        existing_user = db.scalar(
-            select(User).where(User.tenant_id == tenant.id, User.email == normalized_email)
-        )
-        if not existing_user:
-            existing_user = User(
-                tenant_id=tenant.id,
-                email=normalized_email,
-                phone=admin_phone.strip(),
-                password_hash=hash_password(validated_password),
-                status="ACTIVE",
+    # 4. Perform all writes inside an atomic transaction that rolls back on any failure
+    try:
+        tenant = existing_tenant
+        created_tenant = False
+        if tenant is None:
+            tenant = Tenant(
+                tenant_code=normalized_tenant_code,
+                legal_name=normalized_legal_name,
+                display_name=normalized_display_name,
             )
-            db.add(existing_user)
+            db.add(tenant)
             db.flush()
-            created_admin = True
+            created_tenant = True
 
-        for role_code in ("SUPER_ADMIN", "ADMIN"):
-            role_id = roles_map[role_code].id
-            has_role = db.scalar(
-                select(UserRole).where(
-                    UserRole.user_id == existing_user.id,
-                    UserRole.role_id == role_id,
-                )
-            )
-            if not has_role:
-                db.add(UserRole(user_id=existing_user.id, role_id=role_id))
+        _, roles_map = ensure_permissions_and_roles(db, tenant_id=tenant.id)
+        ensure_reference_master_data(db, tenant_id=tenant.id)
 
-        existing_emp = db.scalar(
-            select(Employee).where(
-                Employee.tenant_id == tenant.id,
-                Employee.employee_code == admin_emp_code.strip(),
+        created_admin = False
+        admin_user_id: str | None = existing_admin.id if existing_admin else None
+        if existing_admin is None:
+            assert normalized_email is not None and validated_password is not None
+            existing_user = db.scalar(
+                select(User).where(User.tenant_id == tenant.id, User.email == normalized_email)
             )
-        )
-        if not existing_emp:
-            db.add(
-                Employee(
+            if not existing_user:
+                existing_user = User(
                     tenant_id=tenant.id,
-                    user_id=existing_user.id,
-                    employee_code=admin_emp_code.strip(),
-                    full_name=admin_name.strip(),
-                    department="Management",
-                    designation="System Administrator",
-                    phone=admin_phone.strip(),
                     email=normalized_email,
+                    phone=normalized_admin_phone,
+                    password_hash=hash_password(validated_password),
+                    status="ACTIVE",
+                )
+                db.add(existing_user)
+                db.flush()
+                created_admin = True
+
+            for role_code in ("SUPER_ADMIN", "ADMIN"):
+                role_id = roles_map[role_code].id
+                has_role = db.scalar(
+                    select(UserRole).where(
+                        UserRole.user_id == existing_user.id,
+                        UserRole.role_id == role_id,
+                    )
+                )
+                if not has_role:
+                    db.add(UserRole(user_id=existing_user.id, role_id=role_id))
+
+            existing_emp = db.scalar(
+                select(Employee).where(
+                    Employee.tenant_id == tenant.id,
+                    Employee.employee_code == normalized_emp_code,
                 )
             )
-        admin_user_id = existing_user.id
+            if not existing_emp:
+                db.add(
+                    Employee(
+                        tenant_id=tenant.id,
+                        user_id=existing_user.id,
+                        employee_code=normalized_emp_code,
+                        full_name=normalized_admin_name,
+                        department="Management",
+                        designation="System Administrator",
+                        phone=normalized_admin_phone,
+                        email=normalized_email,
+                    )
+                )
+            admin_user_id = existing_user.id
 
-    seed_default_configs(db, tenant_id=tenant.id, created_by=admin_user_id)
-    db.commit()
+        seed_default_configs(db, tenant_id=tenant.id, created_by=admin_user_id)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
     return {
         "tenant_id": tenant.id,
