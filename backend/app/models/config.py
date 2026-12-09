@@ -1,8 +1,8 @@
 from datetime import datetime
-from sqlalchemy import DateTime, ForeignKey, Index, JSON, SmallInteger, String, Text, UniqueConstraint
+from sqlalchemy import ForeignKey, Index, JSON, SmallInteger, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
+from app.db.base import Base, TimestampMixin, UTCDateTime, UUIDPrimaryKeyMixin
 
 
 class SystemConfigVersion(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -18,13 +18,13 @@ class SystemConfigVersion(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     config_group: Mapped[str] = mapped_column(String(64), nullable=False)
     config_key: Mapped[str] = mapped_column(String(80), nullable=False)
     version_no: Mapped[int] = mapped_column(SmallInteger, default=1, nullable=False)
-    effective_from: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    effective_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    effective_from: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    effective_to: Mapped[datetime | None] = mapped_column(UTCDateTime())
     config_value_json: Mapped[dict] = mapped_column(JSON, nullable=False)
     previous_value_json: Mapped[dict | None] = mapped_column(JSON)
     change_reason: Mapped[str | None] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(24), default="ACTIVE", nullable=False)
     created_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
     approved_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
-    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    approved_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     last_modified_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))

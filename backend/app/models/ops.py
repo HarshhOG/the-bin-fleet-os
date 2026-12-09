@@ -1,8 +1,8 @@
 from datetime import datetime
-from sqlalchemy import DateTime, ForeignKey, JSON, SmallInteger, String, Text, UniqueConstraint
+from sqlalchemy import ForeignKey, JSON, SmallInteger, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin, utc_now
+from app.db.base import Base, TimestampMixin, UTCDateTime, UUIDPrimaryKeyMixin, utc_now
 
 
 class VerificationChecklist(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -15,7 +15,7 @@ class VerificationChecklist(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     completed_checks: Mapped[int] = mapped_column(SmallInteger, default=0, nullable=False)
     total_checks: Mapped[int] = mapped_column(SmallInteger, default=11, nullable=False)
     remarks: Mapped[str | None] = mapped_column(Text)
-    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    verified_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
 
 class VerificationItem(Base, UUIDPrimaryKeyMixin):
@@ -28,7 +28,7 @@ class VerificationItem(Base, UUIDPrimaryKeyMixin):
     status: Mapped[str] = mapped_column(String(24), default="PENDING", nullable=False)
     notes: Mapped[str | None] = mapped_column(Text)
     checked_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
-    checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    checked_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
 
 class OperationalException(Base, UUIDPrimaryKeyMixin):
@@ -48,8 +48,8 @@ class OperationalException(Base, UUIDPrimaryKeyMixin):
     status: Mapped[str] = mapped_column(String(24), default="OPEN", nullable=False)
     resolution_notes: Mapped[str | None] = mapped_column(Text)
     resolved_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
-    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    resolved_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)
 
 
 class AuditLog(Base, UUIDPrimaryKeyMixin):
@@ -67,4 +67,4 @@ class AuditLog(Base, UUIDPrimaryKeyMixin):
     approved_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
     ip_address: Mapped[str | None] = mapped_column(String(64))
     request_id: Mapped[str | None] = mapped_column(String(64))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)

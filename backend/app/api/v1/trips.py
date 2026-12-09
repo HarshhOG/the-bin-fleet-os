@@ -278,6 +278,8 @@ def create_trip(
     created_ts = payload.trip_created_at or datetime.now(timezone.utc)
     if created_ts.tzinfo is None:
         created_ts = created_ts.replace(tzinfo=timezone.utc)
+    else:
+        created_ts = created_ts.astimezone(timezone.utc)
 
     sla_cfg, sla_cfg_id = get_effective_config(
         db,
@@ -657,6 +659,8 @@ def record_trip_milestone(
     occ = payload.occurred_at or datetime.now(timezone.utc)
     if occ.tzinfo is None:
         occ = occ.replace(tzinfo=timezone.utc)
+    else:
+        occ = occ.astimezone(timezone.utc)
 
     if payload.odometer_km is not None and trip.starting_km is not None and payload.odometer_km < trip.starting_km:
         raise HTTPException(status_code=422, detail="Odometer reading cannot be less than starting_km")
@@ -791,6 +795,8 @@ def update_trip_location(
     occ = payload.reported_at or datetime.now(timezone.utc)
     if occ.tzinfo is None:
         occ = occ.replace(tzinfo=timezone.utc)
+    else:
+        occ = occ.astimezone(timezone.utc)
 
     trip.last_known_location = payload.location_text
     trip.last_known_lat = payload.latitude

@@ -10,7 +10,7 @@ from app.services.config_service import get_effective_config
 
 
 def _tz(dt: datetime) -> datetime:
-    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
 def evaluate_idle_threshold(
@@ -33,6 +33,7 @@ def evaluate_idle_threshold(
     threshold_hours = Decimal(str(idle_cfg.get("idle_alert_threshold_hours", 24)))
 
     if attendance.status != "PRESENT_IDLE":
+        # Close any active idle incidents when truck returns to working/other state
         open_incidents = db.scalars(
             select(IdleIncident).where(
                 IdleIncident.tenant_id == tenant_id,
@@ -58,6 +59,7 @@ def evaluate_idle_threshold(
 
     end_ref = _tz(attendance.idle_ended_at) if attendance.idle_ended_at else now
     elapsed_hours = q2(max(Decimal("0.00"), Decimal(str((end_ref - started_at).total_seconds() / 3600))))
+    # Also ensure consecutive_idle_days >= 1 triggers when elapsed >= threshold_hours
     if elapsed_hours < threshold_hours:
         return None
 

@@ -210,7 +210,7 @@ def seed_default_configs(db: Session, *, tenant_id: str, created_by: str | None 
 def _ensure_tz(dt: datetime) -> datetime:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
-    return dt
+    return dt.astimezone(timezone.utc)
 
 
 def get_effective_config_record(
@@ -238,6 +238,7 @@ def get_effective_config_record(
         eff_to = _ensure_tz(row.effective_to) if row.effective_to else None
         if eff_from <= target_dt and (eff_to is None or eff_to >= target_dt):
             return row
+    # Fallback to latest active if target_dt predates seeded effective_from
     for row in rows:
         if row.status == "ACTIVE":
             return row

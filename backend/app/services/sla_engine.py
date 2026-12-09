@@ -13,7 +13,7 @@ from app.services.config_service import get_effective_config
 def _to_tz(dt: datetime) -> datetime:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
-    return dt
+    return dt.astimezone(timezone.utc)
 
 
 def _trip_sla_config(db: Session, trip: Trip) -> tuple[dict, str | None]:
@@ -74,7 +74,8 @@ def _record_breach(
         )
     )
     if existing:
-        existing.actual_at = actual_at
+        existing.expected_by_at = _to_tz(expected_by)
+        existing.actual_at = _to_tz(actual_at) if actual_at else None
         existing.hours_delayed = q2(hours_delayed)
         existing.details_json = details
         db.flush()
@@ -131,6 +132,7 @@ def evaluate_trip_slas(db: Session, *, trip: Trip, as_of: datetime | None = None
     unloading_deadline: datetime | None = None
     next_load_deadline: datetime | None = None
 
+    # A. Loading SLA
     if trip.reported_at_loading_at:
         loading_deadline = compute_cutoff_deadline(
             trip.reported_at_loading_at,
@@ -154,6 +156,7 @@ def evaluate_trip_slas(db: Session, *, trip: Trip, as_of: datetime | None = None
                 details={"reported_at_loading": _to_tz(trip.reported_at_loading_at).isoformat(), "cutoff_hour": sla_cfg.get("loading_cutoff_hour", 16)},
             )
 
+    # B. Unloading SLA
     if trip.reported_at_unloading_at:
         unloading_deadline = compute_cutoff_deadline(
             trip.reported_at_unloading_at,
@@ -177,6 +180,7 @@ def evaluate_trip_slas(db: Session, *, trip: Trip, as_of: datetime | None = None
                 details={"reported_at_unloading": _to_tz(trip.reported_at_unloading_at).isoformat(), "cutoff_hour": sla_cfg.get("unloading_cutoff_hour", 16)},
             )
 
+    # D. Transit SLA & ETA
     transit_start = trip.in_transit_started_at or trip.vehicle_released_loading_at
     if transit_start and trip.expected_distance_km:
         eta = compute_transit_eta(
@@ -205,6 +209,7 @@ def evaluate_trip_slas(db: Session, *, trip: Trip, as_of: datetime | None = None
                     },
                 )
 
+    # C. Next-load SLA (after unloading & release, next load arranged within configured hours)
     if trip.vehicle_released_unloading_at:
         next_load_hrs = int(sla_cfg.get("next_load_sla_hours", 24))
         next_load_deadline = _to_tz(trip.vehicle_released_unloading_at) + timedelta(hours=next_load_hrs)

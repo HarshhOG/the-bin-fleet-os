@@ -1,9 +1,9 @@
 from datetime import date, datetime
 from decimal import Decimal
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index, JSON, Numeric, SmallInteger, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Date, ForeignKey, Index, JSON, Numeric, SmallInteger, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin, utc_now
+from app.db.base import Base, TimestampMixin, UTCDateTime, UUIDPrimaryKeyMixin, utc_now
 
 
 class Customer(Base, UUIDPrimaryKeyMixin):
@@ -104,7 +104,7 @@ class TruckDocument(Base, UUIDPrimaryKeyMixin):
     file_url: Mapped[str] = mapped_column(Text, nullable=False)
     verification_status: Mapped[str] = mapped_column(String(24), default="PENDING", nullable=False)
     uploaded_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)
 
 
 class TruckContract(Base, UUIDPrimaryKeyMixin):
@@ -148,10 +148,10 @@ class TruckContract(Base, UUIDPrimaryKeyMixin):
     supersedes_contract_id: Mapped[str | None] = mapped_column(ForeignKey("truck_contracts.id"))
     status: Mapped[str] = mapped_column(String(24), default="ACTIVE", nullable=False)
     approved_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
-    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    approved_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     created_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
     last_modified_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)
 
 
 class Attendance(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -173,15 +173,15 @@ class Attendance(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     daily_km: Mapped[Decimal | None] = mapped_column(Numeric(10, 2))
     idle_reason_code: Mapped[str | None] = mapped_column(String(64))
     idle_or_absent_reason: Mapped[str | None] = mapped_column(Text)
-    idle_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    idle_ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    idle_started_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    idle_ended_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     consecutive_idle_days: Mapped[int] = mapped_column(SmallInteger, default=0, nullable=False)
     assigned_employee_id: Mapped[str | None] = mapped_column(ForeignKey("employees.id"))
     remarks: Mapped[str | None] = mapped_column(Text)
     approval_status: Mapped[str] = mapped_column(String(24), default="PENDING", nullable=False)
     submitted_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
     approved_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
-    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    approved_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     last_modified_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
 
 
@@ -193,8 +193,8 @@ class AttendanceSplitEvent(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     truck_id: Mapped[str] = mapped_column(ForeignKey("trucks.id"), nullable=False)
     trip_id: Mapped[str | None] = mapped_column(ForeignKey("trips.id"))
     event_status: Mapped[str] = mapped_column(String(32), nullable=False)
-    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    ended_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     odometer_km: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
     team_id: Mapped[str | None] = mapped_column(ForeignKey("teams.id"))
     responsible_employee_id: Mapped[str | None] = mapped_column(ForeignKey("employees.id"))
@@ -217,8 +217,8 @@ class IdleIncident(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     attendance_id: Mapped[str | None] = mapped_column(ForeignKey("attendance.id"))
     team_id: Mapped[str | None] = mapped_column(ForeignKey("teams.id"))
     responsible_employee_id: Mapped[str | None] = mapped_column(ForeignKey("employees.id"))
-    idle_started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    idle_ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    idle_started_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    idle_ended_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     duration_hours: Mapped[Decimal] = mapped_column(Numeric(8, 2), default=Decimal("0.00"), nullable=False)
     threshold_hours_snapshot: Mapped[Decimal] = mapped_column(Numeric(8, 2), nullable=False)
     config_version_id: Mapped[str | None] = mapped_column(ForeignKey("system_config_versions.id"))
@@ -226,7 +226,7 @@ class IdleIncident(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     idle_reason_code: Mapped[str | None] = mapped_column(String(64))
     idle_reason_description: Mapped[str | None] = mapped_column(Text)
     reason_submitted_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
-    reason_submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    reason_submitted_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     created_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
     last_modified_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
 
@@ -298,7 +298,7 @@ class OdometerLog(Base, UUIDPrimaryKeyMixin):
     gps_reading_km: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
     discrepancy_km: Mapped[Decimal | None] = mapped_column(Numeric(10, 2))
     source: Mapped[str] = mapped_column(String(32), nullable=False)
-    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    recorded_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)
     photo_url: Mapped[str | None] = mapped_column(Text)
     recorded_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
     verified_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
