@@ -264,10 +264,10 @@ def _validate_bootstrap_password(password: str | None) -> str:
     if not password or not password.strip():
         raise ValueError("BOOTSTRAP_ADMIN_PASSWORD is required when creating the initial admin user")
     cleaned = password.strip()
-    if len(cleaned) < 12:
-        raise ValueError("BOOTSTRAP_ADMIN_PASSWORD must be at least 12 characters long")
     if cleaned.lower() in FORBIDDEN_BOOTSTRAP_PASSWORDS:
         raise ValueError("BOOTSTRAP_ADMIN_PASSWORD cannot use a known weak or demo password")
+    if len(cleaned) < 12:
+        raise ValueError("BOOTSTRAP_ADMIN_PASSWORD must be at least 12 characters long")
     return cleaned
 
 
@@ -309,6 +309,7 @@ def bootstrap_production(
         select(User)
         .join(UserRole, UserRole.user_id == User.id)
         .where(User.tenant_id == tenant.id, UserRole.role_id.in_(admin_role_ids))
+        .limit(1)
     )
 
     created_admin = False

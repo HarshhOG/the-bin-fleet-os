@@ -109,13 +109,23 @@ def test_demo_seeding_blocked_in_prod_and_staging(tmp_path, monkeypatch, env_nam
 
 
 def test_fastapi_lifespan_does_not_create_tables_or_seed(monkeypatch):
+    import app.main as main_module
+    import app.seed as seed_module
+
     create_calls = []
+    seed_calls = []
 
     def _forbidden_create_all(*args, **kwargs):
         create_calls.append((args, kwargs))
         raise AssertionError("Base.metadata.create_all() must not run during FastAPI startup")
 
+    def _forbidden_seed(*args, **kwargs):
+        seed_calls.append((args, kwargs))
+        raise AssertionError("seed_pilot_data() must not run during FastAPI startup")
+
+    assert not hasattr(main_module, "seed_pilot_data")
     monkeypatch.setattr(Base.metadata, "create_all", _forbidden_create_all)
+    monkeypatch.setattr(seed_module, "seed_pilot_data", _forbidden_seed)
 
     with TestClient(app) as c:
         resp = c.get("/health")
@@ -123,6 +133,7 @@ def test_fastapi_lifespan_does_not_create_tables_or_seed(monkeypatch):
         assert resp.json()["status"] == "ok"
 
     assert create_calls == []
+    assert seed_calls == []
 
 
 def test_alembic_upgrade_downgrade_and_production_bootstrap(tmp_path, monkeypatch):
@@ -148,6 +159,26 @@ def test_alembic_upgrade_downgrade_and_production_bootstrap(tmp_path, monkeypatc
                 display_name="THE BIN — Fleet OS",
                 admin_email="ops-admin@thebin.example",
                 admin_password="demo1234",
+            )
+
+        with pytest.raises(ValueError, match="12 characters"):
+            bootstrap_production(
+                db,
+                tenant_code="THEBIN",
+                legal_name="THE BIN Fleet Operations Pvt Ltd",
+                display_name="THE BIN — Fleet OS",
+                admin_email="ops-admin@thebin.example",
+                admin_password="shortpass",
+            )
+
+        with pytest.raises(ValueError, match="weak or demo"):
+            bootstrap_production(
+                db,
+                tenant_code="THEBIN",
+                legal_name="THE BIN Fleet Operations Pvt Ltd",
+                display_name="THE BIN — Fleet OS",
+                admin_email="ops-admin@thebin.example",
+                admin_password="123456789012",
             )
 
         res1 = bootstrap_production(
