@@ -1,0 +1,23 @@
+# Python & FastAPI
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.db
+*.sqlite
+*.sqlite3
+
+# Node & Next.js
+node_modules/
+.next/
+out/
+dist/
+*.tsbuildinfo
+
+# Secrets & Environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
