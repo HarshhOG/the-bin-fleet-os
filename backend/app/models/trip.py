@@ -1,9 +1,9 @@
 from datetime import date, datetime
 from decimal import Decimal
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index, JSON, Numeric, SmallInteger, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Date, ForeignKey, Index, JSON, Numeric, SmallInteger, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin, utc_now
+from app.db.base import Base, TimestampMixin, UTCDateTime, UUIDPrimaryKeyMixin, utc_now
 
 
 class Trip(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -48,22 +48,22 @@ class Trip(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     collection_owner_party: Mapped[str] = mapped_column(String(32), default="COMPANY", nullable=False)
     sla_config_version_id: Mapped[str | None] = mapped_column(ForeignKey("system_config_versions.id"))
     sla_config_snapshot_json: Mapped[dict | None] = mapped_column(JSON)
-    reported_at_loading_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    loading_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    loading_completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    vehicle_released_loading_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    in_transit_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    reported_at_unloading_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    unloading_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    unloading_completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    vehicle_released_unloading_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    expected_arrival_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    actual_arrival_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    reported_at_loading_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    loading_started_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    loading_completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    vehicle_released_loading_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    in_transit_started_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    reported_at_unloading_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    unloading_started_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    unloading_completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    vehicle_released_unloading_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    expected_arrival_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    actual_arrival_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     last_known_location: Mapped[str | None] = mapped_column(String(255))
     last_known_lat: Mapped[Decimal | None] = mapped_column(Numeric(10, 6))
     last_known_lng: Mapped[Decimal | None] = mapped_column(Numeric(10, 6))
     last_location_source: Mapped[str] = mapped_column(String(16), default="MANUAL", nullable=False)
-    last_location_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_location_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     expected_revenue_amt: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=Decimal("0.00"), nullable=False)
     allocated_rent_amt: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0.00"), nullable=False)
     operational_status: Mapped[str] = mapped_column(String(40), default="CREATED", nullable=False)
@@ -72,9 +72,9 @@ class Trip(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     financial_status: Mapped[str] = mapped_column(String(32), default="OPEN", nullable=False)
     pod_received: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     pod_verified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    central_ops_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    financially_closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    submitted_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    central_ops_verified_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    financially_closed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     financially_closed_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
     created_by: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False)
     last_modified_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
@@ -91,7 +91,7 @@ class TripMilestone(Base, UUIDPrimaryKeyMixin):
     trip_id: Mapped[str] = mapped_column(ForeignKey("trips.id", ondelete="CASCADE"), nullable=False)
     milestone_step: Mapped[int] = mapped_column(SmallInteger, nullable=False)
     milestone_code: Mapped[str] = mapped_column(String(48), nullable=False)
-    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    occurred_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
     employee_id: Mapped[str | None] = mapped_column(ForeignKey("employees.id"))
     team_id: Mapped[str | None] = mapped_column(ForeignKey("teams.id"))
     odometer_km: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
@@ -102,7 +102,7 @@ class TripMilestone(Base, UUIDPrimaryKeyMixin):
     evidence_url: Mapped[str | None] = mapped_column(Text)
     remarks: Mapped[str | None] = mapped_column(Text)
     recorded_by: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)
 
 
 class SLABreach(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -119,15 +119,15 @@ class SLABreach(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     truck_id: Mapped[str] = mapped_column(ForeignKey("trucks.id"), nullable=False)
     breach_type: Mapped[str] = mapped_column(String(32), nullable=False)
     sla_config_version_id: Mapped[str | None] = mapped_column(ForeignKey("system_config_versions.id"))
-    expected_by_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    actual_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expected_by_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    actual_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     hours_delayed: Mapped[Decimal] = mapped_column(Numeric(8, 2), default=Decimal("0.00"), nullable=False)
     responsible_employee_id: Mapped[str | None] = mapped_column(ForeignKey("employees.id"))
     team_id: Mapped[str | None] = mapped_column(ForeignKey("teams.id"))
     status: Mapped[str] = mapped_column(String(24), default="OPEN", nullable=False)
     details_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     resolved_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
-    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    resolved_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     resolution_notes: Mapped[str | None] = mapped_column(Text)
 
 
@@ -141,9 +141,9 @@ class TripStop(Base, UUIDPrimaryKeyMixin):
     stop_type: Mapped[str] = mapped_column(String(24), nullable=False)
     location_name: Mapped[str] = mapped_column(String(255), nullable=False)
     warehouse_id: Mapped[str | None] = mapped_column(ForeignKey("warehouses.id"))
-    scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    arrived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    departed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    scheduled_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    arrived_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    departed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     quantity_handled: Mapped[Decimal | None] = mapped_column(Numeric(12, 3))
     quantity_unit: Mapped[str | None] = mapped_column(String(20))
     odometer_km: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
@@ -157,8 +157,8 @@ class TripDriver(Base, UUIDPrimaryKeyMixin):
     trip_id: Mapped[str] = mapped_column(ForeignKey("trips.id", ondelete="CASCADE"), nullable=False)
     driver_id: Mapped[str] = mapped_column(ForeignKey("drivers.id"), nullable=False)
     is_primary: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    assigned_from: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
-    assigned_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    assigned_from: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)
+    assigned_to: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
 
 class TripAssignment(Base, UUIDPrimaryKeyMixin):
@@ -169,9 +169,9 @@ class TripAssignment(Base, UUIDPrimaryKeyMixin):
     responsibility: Mapped[str] = mapped_column(String(40), nullable=False)
     employee_id: Mapped[str] = mapped_column(ForeignKey("employees.id"), nullable=False)
     assigned_by: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False)
-    assigned_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    assigned_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
 
 class TripDocument(Base, UUIDPrimaryKeyMixin):
@@ -187,5 +187,5 @@ class TripDocument(Base, UUIDPrimaryKeyMixin):
     rejection_reason: Mapped[str | None] = mapped_column(Text)
     uploaded_by: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False)
     verified_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
-    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    verified_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)

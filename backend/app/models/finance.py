@@ -1,9 +1,9 @@
 from datetime import date, datetime
 from decimal import Decimal
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index, JSON, Numeric, SmallInteger, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Date, ForeignKey, Index, JSON, Numeric, SmallInteger, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin, utc_now
+from app.db.base import Base, TimestampMixin, UTCDateTime, UUIDPrimaryKeyMixin, utc_now
 
 
 class ExpenseCategory(Base, UUIDPrimaryKeyMixin):
@@ -69,9 +69,9 @@ class TripExpense(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     receipt_url: Mapped[str | None] = mapped_column(Text)
     duplicate_hash: Mapped[str | None] = mapped_column(String(64))
     submitted_by: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False)
-    submitted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    submitted_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)
     verified_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
-    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    verified_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     verification_status: Mapped[str] = mapped_column(String(24), default="PENDING", nullable=False)
     verification_remarks: Mapped[str | None] = mapped_column(Text)
     settlement_status: Mapped[str] = mapped_column(String(32), default="PENDING_VERIFICATION", nullable=False)
@@ -86,13 +86,13 @@ class TripExpenseRevision(Base, UUIDPrimaryKeyMixin):
     tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), nullable=False)
     trip_expense_id: Mapped[str] = mapped_column(ForeignKey("trip_expenses.id", ondelete="CASCADE"), nullable=False)
     revision_no: Mapped[int] = mapped_column(SmallInteger, default=1, nullable=False)
-    revision_type: Mapped[str] = mapped_column(String(24), nullable=False)
+    revision_type: Mapped[str] = mapped_column(String(24), nullable=False)  # ESTIMATED, ACTUAL, CORRECTION
     amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
     paid_by_type: Mapped[str] = mapped_column(String(24), nullable=False)
     responsible_party: Mapped[str] = mapped_column(String(24), nullable=False)
     notes: Mapped[str | None] = mapped_column(Text)
     created_by: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)
 
 
 class TripReconciliation(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -115,7 +115,7 @@ class TripReconciliation(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     verification_status: Mapped[str] = mapped_column(String(24), default="PENDING", nullable=False)
     reconciled_by: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False)
     verified_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
-    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    verified_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     notes: Mapped[str | None] = mapped_column(Text)
 
 
@@ -184,8 +184,8 @@ class Payment(Base, UUIDPrimaryKeyMixin):
     processed_by: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False)
     approved_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
     reconciled_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
-    reconciled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    reconciled_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)
 
 
 class PaymentAllocation(Base, UUIDPrimaryKeyMixin):
@@ -199,7 +199,7 @@ class PaymentAllocation(Base, UUIDPrimaryKeyMixin):
     is_reversed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     reversal_reason: Mapped[str | None] = mapped_column(Text)
     allocated_by: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)
 
 
 class Collection(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -241,7 +241,7 @@ class EmployeeReimbursement(Base, UUIDPrimaryKeyMixin):
     claim_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
     settled_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0.00"), nullable=False)
     status: Mapped[str] = mapped_column(String(24), default="OPEN", nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)
 
 
 class VendorSettlement(Base, UUIDPrimaryKeyMixin):
@@ -274,8 +274,8 @@ class VendorSettlement(Base, UUIDPrimaryKeyMixin):
     reopened_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
     generated_by: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False)
     approved_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
-    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    approved_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)
 
 
 class VendorSettlementLine(Base, UUIDPrimaryKeyMixin):
@@ -320,7 +320,7 @@ class VendorLedger(Base, UUIDPrimaryKeyMixin):
     description: Mapped[str] = mapped_column(Text, nullable=False)
     reversal_of_id: Mapped[str | None] = mapped_column(ForeignKey("vendor_ledger.id"))
     created_by: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)
 
 
 class VendorStatement(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -345,7 +345,7 @@ class VendorStatement(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     closing_balance: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=Decimal("0.00"), nullable=False)
     acknowledgement_status: Mapped[str] = mapped_column(String(24), default="DRAFT", nullable=False)
     acknowledged_by_name: Mapped[str | None] = mapped_column(String(150))
-    acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    acknowledged_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     dispute_notes: Mapped[str | None] = mapped_column(Text)
     statement_snapshot_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     generated_by: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False)
@@ -365,7 +365,7 @@ class Reconciliation(Base, UUIDPrimaryKeyMixin):
     status: Mapped[str] = mapped_column(String(32), default="MATCHED", nullable=False)
     notes: Mapped[str | None] = mapped_column(Text)
     reconciled_by: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False)
-    reconciled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    reconciled_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)
 
 
 class PeriodLock(Base, UUIDPrimaryKeyMixin):
@@ -377,7 +377,7 @@ class PeriodLock(Base, UUIDPrimaryKeyMixin):
     billing_month: Mapped[int] = mapped_column(SmallInteger, nullable=False)
     is_locked: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     locked_by: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False)
-    locked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    locked_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)
     reopened_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
-    reopened_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    reopened_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     reopen_reason: Mapped[str | None] = mapped_column(Text)

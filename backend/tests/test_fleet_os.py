@@ -596,3 +596,162 @@ def test_10_rbac_no_self_elevation_vendor_and_tenant_isolation(client):
 
     other_ledger = c.get(f"/api/v1/vendors/{v2_id}/ledger", headers=_auth(vendor_tok))
     assert other_ledger.status_code == 403
+
+
+def test_11_timezone_offset_persistence_and_sla_cutoff_boundaries(client):
+    from app.models.trip import Trip
+
+    c, Session = client
+    admin_tok, _ = _login(c, "admin@thebin.in")
+    fleet_tok, _ = _login(c, "fleet@thebin.in")
+    trucks = c.get("/api/v1/trucks", headers=_auth(fleet_tok)).json()
+    assert len(trucks) >= 3
+
+    # Case 1: Pre-cutoff (< 16:00 IST) -> same calendar day; exact cutoff (16:00 IST) -> +24h; exact ETA
+    t1 = c.post(
+        "/api/v1/trips",
+        headers=_auth(fleet_tok),
+        json={
+            "booking_date": "2026-11-10",
+            "truck_id": trucks[0]["id"],
+            "origin_location": "Bengaluru",
+            "destination_location": "Mumbai",
+            "expected_distance_km": 800,
+            "starting_km": 10000,
+            "trip_created_at": "2026-11-10T09:00:00+05:30",
+        },
+    ).json()["id"]
+
+    # 15:59 IST is 1 minute before 16:00 IST cutoff -> deadline is 23:59:59 IST (18:29:59 UTC)
+    m1_rep = c.post(
+        f"/api/v1/trips/{t1}/milestones",
+        headers=_auth(fleet_tok),
+        json={"milestone_code": "VEHICLE_REPORTED_AT_LOADING", "occurred_at": "2026-11-10T15:59:00+05:30"},
+    ).json()
+    assert datetime.fromisoformat(m1_rep["sla_evaluation"]["loading_deadline"]) == datetime(
+        2026, 11, 10, 18, 29, 59, tzinfo=timezone.utc
+    )
+
+    m1_rel = c.post(
+        f"/api/v1/trips/{t1}/milestones",
+        headers=_auth(fleet_tok),
+        json={"milestone_code": "VEHICLE_RELEASED_LOADING", "occurred_at": "2026-11-10T23:30:00+05:30"},
+    ).json()
+    assert m1_rel["sla_evaluation"]["loading_breached"] is False
+
+    m1_tr = c.post(
+        f"/api/v1/trips/{t1}/milestones",
+        headers=_auth(fleet_tok),
+        json={"milestone_code": "IN_TRANSIT", "occurred_at": "2026-11-10T23:30:00+05:30"},
+    ).json()
+    assert datetime.fromisoformat(m1_tr["sla_evaluation"]["expected_arrival_at"]) == datetime(
+        2026, 11, 12, 18, 0, 0, tzinfo=timezone.utc
+    )
+
+    # Report unloading at exact 16:00:00 IST cutoff -> deadline is +24h (Nov 13 16:00 IST = 10:30 UTC)
+    m1_uarr = c.post(
+        f"/api/v1/trips/{t1}/milestones",
+        headers=_auth(fleet_tok),
+        json={"milestone_code": "VEHICLE_REPORTED_AT_UNLOADING", "occurred_at": "2026-11-12T16:00:00+05:30"},
+    ).json()
+    assert m1_uarr["sla_evaluation"]["transit_breached"] is False
+    assert datetime.fromisoformat(m1_uarr["sla_evaluation"]["unloading_deadline"]) == datetime(
+        2026, 11, 13, 10, 30, 0, tzinfo=timezone.utc
+    )
+
+    m1_urel = c.post(
+        f"/api/v1/trips/{t1}/milestones",
+        headers=_auth(fleet_tok),
+        json={"milestone_code": "VEHICLE_RELEASED_UNLOADING", "occurred_at": "2026-11-13T15:59:00+05:30", "odometer_km": 10810},
+    ).json()
+    assert m1_urel["sla_evaluation"]["unloading_breached"] is False
+
+    # Case 2: Non-UTC (-05:00 & +05:30) persistence across requests in SQLite without offset drift
+    t2 = c.post(
+        "/api/v1/trips",
+        headers=_auth(fleet_tok),
+        json={
+            "booking_date": "2026-11-15",
+            "truck_id": trucks[1]["id"],
+            "origin_location": "Chennai",
+            "destination_location": "Delhi",
+            "expected_distance_km": 400,
+            "starting_km": 20000,
+            "trip_created_at": "2026-11-15T00:00:00-05:00",
+        },
+    ).json()["id"]
+
+    # 05:30-05:00 == 10:30 UTC == 16:00+05:30
+    c.post(
+        f"/api/v1/trips/{t2}/milestones",
+        headers=_auth(fleet_tok),
+        json={"milestone_code": "VEHICLE_REPORTED_AT_UNLOADING", "occurred_at": "2026-11-15T05:30:00-05:00"},
+    )
+    with Session() as db:
+        db_trip = db.get(Trip, t2)
+        assert db_trip.reported_at_unloading_at is not None
+        assert db_trip.reported_at_unloading_at.tzinfo == timezone.utc
+        assert db_trip.reported_at_unloading_at == datetime(2026, 11, 15, 10, 30, 0, tzinfo=timezone.utc)
+
+    # Released 1 minute past +24h deadline (16:01 IST = 10:31 UTC)
+    m2_urel = c.post(
+        f"/api/v1/trips/{t2}/milestones",
+        headers=_auth(fleet_tok),
+        json={"milestone_code": "VEHICLE_RELEASED_UNLOADING", "occurred_at": "2026-11-16T16:01:00+05:30", "odometer_km": 20400},
+    ).json()
+    assert m2_urel["sla_evaluation"]["unloading_breached"] is True
+
+    # Case 3: Admin-configured unloading cutoff & window evaluated cleanly on offset timestamps
+    cfg_upd = c.put(
+        "/api/v1/admin/configs/SLA_RULES/sla_defaults",
+        headers=_auth(admin_tok),
+        json={
+            "value": {
+                "loading_cutoff_hour": 15,
+                "loading_cutoff_minute": 0,
+                "loading_after_cutoff_hours": 18,
+                "unloading_cutoff_hour": 14,
+                "unloading_cutoff_minute": 30,
+                "unloading_after_cutoff_hours": 12,
+                "next_load_sla_hours": 24,
+                "transit_daily_benchmark_km": 400,
+                "transit_buffer_hours": 0,
+                "timezone": "Asia/Kolkata",
+            },
+            "effective_from": "2027-01-09T00:00:00+05:30",
+            "change_reason": "Tighten unloading SLA cutoff to 14:30 IST",
+        },
+    )
+    assert cfg_upd.status_code == 200
+
+    t3 = c.post(
+        "/api/v1/trips",
+        headers=_auth(fleet_tok),
+        json={
+            "booking_date": "2027-01-10",
+            "truck_id": trucks[2]["id"],
+            "origin_location": "Nagpur",
+            "destination_location": "Jaipur",
+            "expected_distance_km": 400,
+            "starting_km": 30000,
+            "trip_created_at": "2027-01-10T09:00:00+05:30",
+        },
+    ).json()["id"]
+
+    # 14:45 IST is after custom 14:30 IST cutoff -> +12h deadline = 2027-01-11 02:45 IST (2027-01-10 21:15 UTC)
+    c.post(
+        f"/api/v1/trips/{t3}/milestones",
+        headers=_auth(fleet_tok),
+        json={"milestone_code": "VEHICLE_REPORTED_AT_UNLOADING", "occurred_at": "2027-01-10T14:45:00+05:30"},
+    )
+    m3_urel = c.post(
+        f"/api/v1/trips/{t3}/milestones",
+        headers=_auth(fleet_tok),
+        json={"milestone_code": "VEHICLE_RELEASED_UNLOADING", "occurred_at": "2027-01-11T04:45:00+05:30", "odometer_km": 30400},
+    ).json()
+    assert m3_urel["sla_evaluation"]["unloading_breached"] is True
+
+    t3_detail = c.get(f"/api/v1/trips/{t3}", headers=_auth(fleet_tok)).json()
+    breach = next(b for b in t3_detail["sla_breaches"] if b["breach_type"] == "UNLOADING_SLA")
+    assert datetime.fromisoformat(breach["expected_by_at"]) == datetime(2027, 1, 10, 21, 15, 0, tzinfo=timezone.utc)
+    assert breach["hours_delayed"] == 2.0
