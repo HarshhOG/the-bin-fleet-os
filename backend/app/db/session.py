@@ -16,13 +16,16 @@ if is_sqlite:
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.close()
 else:
-    # Configured for Supabase PostgreSQL & PgBouncer transaction pooler resilience
+    # Configured for Supabase PostgreSQL & Supavisor transaction/session pooler resilience
     connect_args = {"prepare_threshold": None} if ":6543" in db_url else {}
     engine = create_engine(
         db_url,
         connect_args=connect_args,
+        pool_size=settings.DB_POOL_SIZE,
+        max_overflow=settings.DB_MAX_OVERFLOW,
+        pool_timeout=settings.DB_POOL_TIMEOUT,
+        pool_recycle=settings.DB_POOL_RECYCLE,
         pool_pre_ping=True,
-        pool_recycle=300,
         future=True,
     )
 

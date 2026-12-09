@@ -3,6 +3,8 @@ from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.bootstrap import ensure_permissions_and_roles
+from app.core.config import settings
 from app.core.security import hash_password
 from app.models.finance import (
     Collection,
@@ -24,9 +26,6 @@ from app.models.fleet import (
 from app.models.ops import OperationalException
 from app.models.tenant import (
     Employee,
-    Permission,
-    Role,
-    RolePermission,
     Team,
     Tenant,
     User,
@@ -39,105 +38,26 @@ from app.services.config_service import get_effective_config, seed_default_confi
 from app.services.idle_engine import evaluate_idle_threshold
 from app.services.workflow_engine import compute_expense_duplicate_hash, ensure_central_ops_checklist
 
-ALL_PERMISSIONS = [
-    ("fleet.truck.view", "fleet", "view"),
-    ("fleet.truck.manage", "fleet", "manage"),
-    ("fleet.contract.manage", "fleet", "contract"),
-    ("attendance.submit", "attendance", "submit"),
-    ("attendance.approve", "attendance", "approve"),
-    ("trip.create_execute", "trip", "create_execute"),
-    ("trip.assign_roles", "trip", "assign_roles"),
-    ("expense.submit", "expense", "submit"),
-    ("expense.verify_line", "expense", "verify_line"),
-    ("central_ops.checklist", "central_ops", "checklist"),
-    ("accounts.payment.create", "accounts", "payment_create"),
-    ("accounts.payment.approve", "accounts", "payment_approve"),
-    ("accounts.payment.reverse", "accounts", "payment_reverse"),
-    ("accounts.collection.update", "accounts", "collection_update"),
-    ("settlement.generate", "settlement", "generate"),
-    ("settlement.approve_lock", "settlement", "approve_lock"),
-    ("settlement.reopen", "settlement", "reopen"),
-    ("trip.financial_close", "trip", "financial_close"),
-    ("reports.pnl_export", "reports", "pnl_export"),
-    ("admin.audit_logs.view", "admin", "audit_logs"),
-    ("admin.employees.manage", "admin", "employees"),
-    ("admin.config.manage", "admin", "config"),
-]
-
-ROLE_MATRIX = {
-    "SUPER_ADMIN": [p[0] for p in ALL_PERMISSIONS],
-    "ADMIN": [p[0] for p in ALL_PERMISSIONS],
-    "TENANT_ADMIN": [p[0] for p in ALL_PERMISSIONS],
-    "LOGISTICS_MANAGER": [
-        "fleet.truck.view", "fleet.truck.manage", "fleet.contract.manage",
-        "attendance.submit", "attendance.approve", "trip.create_execute",
-        "trip.assign_roles", "expense.submit", "accounts.collection.update",
-        "reports.pnl_export", "admin.audit_logs.view",
-    ],
-    "TEAM_LEAD": [
-        "fleet.truck.view", "fleet.truck.manage", "attendance.submit", "attendance.approve",
-        "trip.create_execute", "trip.assign_roles", "expense.submit", "reports.pnl_export",
-    ],
-    "LOGISTICS_EXEC": [
-        "fleet.truck.view", "fleet.truck.manage", "fleet.contract.manage",
-        "attendance.submit", "attendance.approve", "trip.create_execute",
-        "trip.assign_roles", "expense.submit", "accounts.collection.update", "reports.pnl_export",
-    ],
-    "FLEET_EXEC": [
-        "fleet.truck.view", "fleet.truck.manage", "fleet.contract.manage",
-        "attendance.submit", "attendance.approve", "trip.create_execute",
-        "trip.assign_roles", "expense.submit", "accounts.collection.update", "reports.pnl_export",
-    ],
-    "GROUND_OPS": [
-        "fleet.truck.view", "attendance.submit", "trip.create_execute", "expense.submit",
-    ],
-    "CENTRAL_OPS": [
-        "fleet.truck.view", "fleet.contract.manage", "attendance.approve",
-        "trip.assign_roles", "expense.verify_line", "central_ops.checklist",
-        "reports.pnl_export", "admin.audit_logs.view",
-    ],
-    "ACCOUNTS": [
-        "fleet.truck.view", "fleet.contract.manage", "accounts.payment.create",
-        "accounts.payment.approve", "accounts.payment.reverse", "accounts.collection.update",
-        "settlement.generate", "settlement.approve_lock", "settlement.reopen",
-        "trip.financial_close", "reports.pnl_export", "admin.audit_logs.view",
-    ],
-    "ACCOUNTS_EXEC": [
-        "fleet.truck.view", "expense.submit", "accounts.payment.create",
-        "accounts.collection.update", "settlement.generate", "trip.financial_close", "reports.pnl_export",
-    ],
-    "ACCOUNTS_MGR": [
-        "fleet.truck.view", "fleet.contract.manage", "accounts.payment.create",
-        "accounts.payment.approve", "accounts.payment.reverse", "accounts.collection.update",
-        "settlement.generate", "settlement.approve_lock", "settlement.reopen",
-        "trip.financial_close", "reports.pnl_export", "admin.audit_logs.view",
-    ],
-    "VENDOR": [
-        "fleet.truck.view",
-    ],
-}
-
 
 def seed_pilot_data(db: Session) -> dict:
+    if not settings.is_dev_seed_allowed:
+        raise RuntimeError(
+            f"Demo pilot seeding is forbidden in APP_ENV={settings.APP_ENV!r}. "
+            "Allowed environments: development, local, test."
+        )
+
     existing = db.scalar(select(Tenant).where(Tenant.tenant_code == "NINJACART"))
     if existing:
         seed_default_configs(db, tenant_id=existing.id)
         return {"tenant_id": existing.id, "seeded": False}
 
-    # 1. Permissions
-    perm_map: dict[str, Permission] = {}
-    for code, mod, act in ALL_PERMISSIONS:
-        p = db.scalar(select(Permission).where(Permission.permission_code == code))
-        if not p:
-            p = Permission(permission_code=code, module_name=mod, action_name=act)
-            db.add(p)
-            db.flush()
-        perm_map[code] = p
-
-    # 2. Tenant, Warehouses & Teams
+    # 1. Tenant, Warehouses & Teams
     tenant = Tenant(tenant_code="NINJACART", legal_name="THE BIN Fleet Operations Pvt Ltd", display_name="THE BIN — Fleet OS")
     db.add(tenant)
     db.flush()
+
+    # 2. Permissions & Roles
+    _, roles_map = ensure_permissions_and_roles(db, tenant_id=tenant.id)
 
     wh_blr = Warehouse(tenant_id=tenant.id, warehouse_code="BLR-HUB-01", name="Bengaluru Central Hub", city="Bengaluru", state="Karnataka")
     wh_hyd = Warehouse(tenant_id=tenant.id, warehouse_code="HYD-HUB-01", name="Hyderabad Distribution Hub", city="Hyderabad", state="Telangana")
@@ -148,16 +68,6 @@ def seed_pilot_data(db: Session) -> dict:
     team_hyd = Team(tenant_id=tenant.id, team_code="TEAM-HYD", name="Telangana Express Team", department="Logistics Operations", warehouse_id=wh_hyd.id)
     db.add_all([team_blr, team_hyd])
     db.flush()
-
-    # 3. Roles
-    roles_map: dict[str, Role] = {}
-    for r_code, p_codes in ROLE_MATRIX.items():
-        role = Role(tenant_id=tenant.id, role_code=r_code, role_name=r_code.replace("_", " ").title(), is_system_role=True)
-        db.add(role)
-        db.flush()
-        for pc in p_codes:
-            db.add(RolePermission(role_id=role.id, permission_id=perm_map[pc].id))
-        roles_map[r_code] = role
 
     # 4. Pilot Users & Employees (password: demo1234)
     pwd_hash = hash_password("demo1234")

@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgis/postgis:16-3.4
+    image: postgres:17-alpine
     environment:
       POSTGRES_DB: bin_fleet_os
       POSTGRES_USER: bin_app
@@ -9,17 +9,23 @@ services:
       - "5432:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
-      - ./schema/001_initial_schema.sql:/docker-entrypoint-initdb.d/001_initial_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bin_app -d bin_fleet_os"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
   backend:
     build: ./backend
     environment:
+      APP_ENV: development
       DATABASE_URL: postgresql+psycopg://bin_app:bin_secret_change_me@postgres:5432/bin_fleet_os
       CORS_ORIGINS: '["http://localhost:3000"]'
     ports:
       - "8000:8000"
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
 
   frontend:
     build: ./frontend
