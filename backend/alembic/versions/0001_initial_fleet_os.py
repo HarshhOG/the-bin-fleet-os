@@ -1449,11 +1449,11 @@ def downgrade() -> None:
     op.drop_index("ix_sys_cfg_lookup", table_name="system_config_versions")
     op.drop_table("system_config_versions")
 
-    with op.batch_alter_table("users") as batch_op:
-        batch_op.drop_constraint("fk_users_vendor", type_="foreignkey")
-
-    with op.batch_alter_table("teams") as batch_op:
-        batch_op.drop_constraint("fk_teams_lead_emp", type_="foreignkey")
+    if op.get_bind().dialect.name == "sqlite":
+        op.execute("PRAGMA foreign_keys=OFF")
+    else:
+        op.drop_constraint("fk_users_vendor", "users", type_="foreignkey")
+        op.drop_constraint("fk_teams_lead_emp", "teams", type_="foreignkey")
 
     op.drop_table("vendors")
     op.drop_table("employees")
