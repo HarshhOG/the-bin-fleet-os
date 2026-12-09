@@ -1,0 +1,132 @@
+name: Bootstrap Dev Environment
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_target:
+        description: "Type 'binos-dev' to confirm target database (binos-prod is strictly blocked)"
+        required: true
+        default: "binos-dev"
+      tenant_code:
+        description: "Initial tenant code"
+        required: true
+        default: "THEBIN"
+      legal_name:
+        description: "Tenant legal name"
+        required: true
+        default: "THE BIN Fleet Operations Pvt Ltd"
+      display_name:
+        description: "Tenant display name"
+        required: true
+        default: "THE BIN — Fleet OS (Dev)"
+      admin_name:
+        description: "Initial administrator full name"
+        required: true
+        default: "Fleet OS Dev Admin"
+      admin_emp_code:
+        description: "Initial administrator employee code"
+        required: true
+        default: "EMP-001"
+
+concurrency:
+  group: bootstrap-dev-binos
+  cancel-in-progress: false
+
+jobs:
+  bootstrap-binos-dev:
+    if: github.event.inputs.confirm_target == 'binos-dev'
+    runs-on: ubuntu-latest
+    environment: dev
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      APP_ENV: staging
+      DATABASE_URL: ${{ secrets.DEV_DATABASE_URL }}
+      MIGRATION_DATABASE_URL: ${{ secrets.DEV_MIGRATION_DATABASE_URL }}
+      JWT_SECRET_KEY: ${{ secrets.DEV_JWT_SECRET_KEY }}
+      CORS_ORIGINS: '["http://localhost:3000","https://binos-two.vercel.app","https://binos-harshbinani199-6935s-projects.vercel.app"]'
+      CORS_ORIGIN_REGEX: '^https://binos(-[a-z0-9-]+)?-harshbinani199-6935s-projects\.vercel\.app$'
+      BOOTSTRAP_TENANT_CODE: ${{ inputs.tenant_code }}
+      BOOTSTRAP_TENANT_LEGAL_NAME: ${{ inputs.legal_name }}
+      BOOTSTRAP_TENANT_DISPLAY_NAME: ${{ inputs.display_name }}
+      BOOTSTRAP_ADMIN_EMAIL: ${{ secrets.DEV_BOOTSTRAP_ADMIN_EMAIL }}
+      BOOTSTRAP_ADMIN_PASSWORD: ${{ secrets.DEV_BOOTSTRAP_ADMIN_PASSWORD }}
+      BOOTSTRAP_ADMIN_NAME: ${{ inputs.admin_name }}
+      BOOTSTRAP_ADMIN_EMP_CODE: ${{ inputs.admin_emp_code }}
+    steps:
+      - name: Guard against targeting binos-prod or missing secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          for var in DATABASE_URL MIGRATION_DATABASE_URL JWT_SECRET_KEY BOOTSTRAP_ADMIN_EMAIL BOOTSTRAP_ADMIN_PASSWORD; do
+            if [ -z "${!var:-}" ]; then
+              echo "::error::Missing required secret for $var in GitHub Environment 'dev'."
+              exit 1
+            fi
+          done
+          if [[ "$DATABASE_URL" == *"wntrizfdbpyyhnuvoniz"* ]] || [[ "$MIGRATION_DATABASE_URL" == *"wntrizfdbpyyhnuvoniz"* ]]; then
+            echo "::error::Refusing execution: binos-prod project ref detected."
+            exit 1
+          fi
+          if [[ "$DATABASE_URL" != *"iasmlluikpzuvxcauzdv"* ]] || [[ "$MIGRATION_DATABASE_URL" != *"iasmlluikpzuvxcauzdv"* ]]; then
+            echo "::error::Refusing execution: URLs must target binos-dev (iasmlluikpzuvxcauzdv)."
+            exit 1
+          fi
+          if [[ "$DATABASE_URL" != *":6543"* ]]; then
+            echo "::error::DEV_DATABASE_URL must use Supavisor transaction pooler port 6543."
+            exit 1
+          fi
+          if [[ "$MIGRATION_DATABASE_URL" != *":5432"* ]]; then
+            echo "::error::DEV_MIGRATION_DATABASE_URL must use Supavisor session pooler port 5432."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Validate runtime configuration (check-config)
+        run: python -m app.cli check-config
+
+      - name: Verify Alembic head on binos-dev
+        run: |
+          CURRENT_REV=$(alembic current)
+          HEAD_REV=$(alembic heads)
+          echo "Alembic current: $CURRENT_REV"
+          echo "Alembic head: $HEAD_REV"
+          if ! echo "$CURRENT_REV" | grep -q "(head)"; then
+            echo "::error::binos-dev is not migrated to Alembic head. Run migrations via Render first."
+            exit 1
+          fi
+
+      - name: Run clean admin bootstrap (bootstrap-prod)
+        run: python -m app.cli bootstrap-prod
+
+      - name: Verify clean tenant/admin state and zero demo operational records
+        run: |
+          python - << 'PY'
+          import os
+          from sqlalchemy import create_engine, text
+          eng = create_engine(os.environ["MIGRATION_DATABASE_URL"])
+          with eng.connect() as conn:
+              tenants = conn.execute(text("SELECT COUNT(*) FROM tenants WHERE tenant_code = :c"), {"c": os.environ["BOOTSTRAP_TENANT_CODE"].strip().upper()}).scalar()
+              users = conn.execute(text("SELECT COUNT(*) FROM users")).scalar()
+              vendors = conn.execute(text("SELECT COUNT(*) FROM vendors")).scalar()
+              trucks = conn.execute(text("SELECT COUNT(*) FROM trucks")).scalar()
+              trips = conn.execute(text("SELECT COUNT(*) FROM trips")).scalar()
+              expenses = conn.execute(text("SELECT COUNT(*) FROM trip_expenses")).scalar()
+              assert tenants == 1, f"Expected 1 target tenant, got {tenants}"
+              assert users >= 1, f"Expected >= 1 admin user, got {users}"
+              assert vendors == 0 and trucks == 0 and trips == 0 and expenses == 0, "Unexpected demo operational records found"
+              print(f"Verified binos-dev bootstrap: tenants={tenants}, users={users}, vendors={vendors}, trucks={trucks}, trips={trips}, expenses={expenses}")
+          PY
