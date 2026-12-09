@@ -26,6 +26,77 @@ jobs:
       - name: Run pytest suite
         run: pytest tests -v
 
+  backend-postgres17:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: bin_fleet_os_test
+          POSTGRES_USER: bin_test
+          POSTGRES_PASSWORD: bin_test_password
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd="pg_isready -U bin_test -d bin_fleet_os_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      DATABASE_URL: postgresql+psycopg://bin_test:bin_test_password@localhost:5432/bin_fleet_os_test
+      MIGRATION_DATABASE_URL: postgresql+psycopg://bin_test:bin_test_password@localhost:5432/bin_fleet_os_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Run Alembic upgrade head on PostgreSQL 17
+        run: alembic upgrade head
+      - name: Verify Alembic schema consistency (alembic check)
+        run: alembic check
+      - name: Verify deterministic downgrade and re-upgrade on PostgreSQL 17
+        run: |
+          alembic downgrade base
+          alembic upgrade head
+      - name: Verify production CLI config guard and bootstrap on PostgreSQL 17
+        env:
+          APP_ENV: production
+          JWT_SECRET_KEY: ci-ephemeral-pg17-secret-key-at-least-32-chars
+          CORS_ORIGINS: '["https://binos.vercel.app"]'
+          BOOTSTRAP_TENANT_CODE: THEBIN
+          BOOTSTRAP_ADMIN_EMAIL: admin@binos-ci.example
+          BOOTSTRAP_ADMIN_PASSWORD: CiBootstrapPassword#2026
+        run: |
+          python -m app.cli check-config
+          python -m app.cli bootstrap-prod
+          python -m app.cli bootstrap-prod
+          if python -m app.cli seed-dev; then
+            echo "ERROR: seed-dev unexpectedly succeeded in production!"
+            exit 1
+          fi
+          python -c "
+          from sqlalchemy import create_engine, inspect, text
+          import os
+          eng = create_engine(os.environ['DATABASE_URL'])
+          tables = set(inspect(eng).get_table_names())
+          assert len(tables) == 50, f'Expected 50 tables (49 app + alembic_version), got {len(tables)}'
+          with eng.connect() as conn:
+              assert conn.execute(text('SELECT COUNT(*) FROM vendors')).scalar() == 0
+              assert conn.execute(text('SELECT COUNT(*) FROM trucks')).scalar() == 0
+              assert conn.execute(text('SELECT COUNT(*) FROM trips')).scalar() == 0
+              assert conn.execute(text('SELECT COUNT(*) FROM users')).scalar() == 1
+          print('PostgreSQL 17 schema & bootstrap verification passed:', len(tables), 'tables')
+          "
+      - name: Run full backend pytest suite
+        run: pytest tests -v
+
   frontend-build:
     runs-on: ubuntu-latest
     defaults:

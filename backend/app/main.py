@@ -16,19 +16,11 @@ from app.api.v1 import (
     trips,
 )
 from app.core.config import settings
-from app.db.base import Base
-from app.db.session import SessionLocal, engine
-from app.seed import seed_pilot_data
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):  # type: ignore[no-untyped-def]
-    Base.metadata.create_all(bind=engine)
-    db = SessionLocal()
-    try:
-        seed_pilot_data(db)
-    finally:
-        db.close()
+    settings.validate_production_safety()
     yield
 
 
