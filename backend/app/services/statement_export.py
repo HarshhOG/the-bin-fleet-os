@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime, time, timezone
 from decimal import Decimal
 import io
 from fpdf import FPDF
@@ -50,13 +50,15 @@ def build_vendor_statement(
     )
     opening_outstanding = q2(prior_ledger.running_balance if prior_ledger else vendor.opening_balance)
 
+    period_start_dt = datetime.combine(period_start, time.min, tzinfo=timezone.utc)
+
     old_unpaid_obls = db.scalars(
         select(FinancialObligation).where(
             FinancialObligation.tenant_id == tenant_id,
             FinancialObligation.vendor_id == vendor.id,
             FinancialObligation.direction == "PAYABLE",
             FinancialObligation.status.in_(["OPEN", "PARTIALLY_SETTLED"]),
-            FinancialObligation.created_at < period_start,
+            FinancialObligation.created_at < period_start_dt,
         )
     ).all()
     old_unpaid_bills = q2(sum((Decimal(o.outstanding_amount) for o in old_unpaid_obls), Decimal("0.00")))
