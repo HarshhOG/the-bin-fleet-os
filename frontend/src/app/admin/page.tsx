@@ -70,6 +70,7 @@ export default function AdminPage() {
   const [teamCode, setTeamCode] = useState("");
   const [teamName, setTeamName] = useState("");
   const [newEmail, setNewEmail] = useState("");
+  const [newPassword, setNewPassword] = useState("");
   const [newName, setNewName] = useState("");
   const [newRole, setNewRole] = useState("LOGISTICS_EXEC");
   const [newTeamId, setNewTeamId] = useState("");
@@ -194,13 +195,14 @@ export default function AdminPage() {
         method: "POST",
         body: JSON.stringify({
           email: newEmail,
-          password: "demo1234",
+          password: newPassword,
           full_name: newName,
           role_codes: [newRole],
           team_id: newTeamId || null,
         }),
       });
       setNewEmail("");
+      setNewPassword("");
       setNewName("");
       setMsg("User created with assigned role & team.");
       await loadAll();
@@ -414,10 +416,11 @@ export default function AdminPage() {
             </form>
 
             <form onSubmit={createUser} className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
-              <h3 className="font-semibold text-sm text-slate-900">Add Employee / User (Default pwd: demo1234)</h3>
+              <h3 className="font-semibold text-sm text-slate-900">Add Employee / User</h3>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <input required value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="Full Name" className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-                <input required type="email" value={newEmail} onChange={(e) => setNewEmail(e.target.value)} placeholder="user@thebin.in" className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+                <input required type="email" value={newEmail} onChange={(e) => setNewEmail(e.target.value)} placeholder="user@company.com" className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+                <input required type="password" minLength={12} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder="Initial password (min 12 chars)" className="rounded-lg border border-slate-300 px-3 py-2 text-sm sm:col-span-2" />
                 <select value={newRole} onChange={(e) => setNewRole(e.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm">
                   {["SUPER_ADMIN", "ADMIN", "LOGISTICS_MANAGER", "TEAM_LEAD", "LOGISTICS_EXEC", "GROUND_OPS", "CENTRAL_OPS", "ACCOUNTS", "VENDOR"].map((r) => (
                     <option key={r} value={r}>{r}</option>

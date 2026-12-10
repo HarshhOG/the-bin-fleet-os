@@ -139,22 +139,15 @@ export default function FleetPage() {
   const [msg, setMsg] = useState("");
   const [err, setErr] = useState("");
 
-  async function loadAll() {
-    const q = new URLSearchParams({ view: calView, target_date: attDate });
-    if (filterVendor) q.set("vendor_id", filterVendor);
-    if (filterTeam) q.set("team_id", filterTeam);
-    if (filterTruck) q.set("truck_id", filterTruck);
-
-    const [t, cal, rn, dn, v, ms] = await Promise.all([
+  async function loadBase() {
+    const [t, rn, dn, v, ms] = await Promise.all([
       apiFetch<TruckRow[]>("/trucks"),
-      apiFetch<CalendarResponse>(`/attendance/calendar?${q.toString()}`),
       apiFetch<DailyRentalRow[]>("/attendance/daily-rentals"),
       apiFetch<DebitNoteRow[]>("/attendance/debit-notes"),
       apiFetch<VendorOption[]>("/vendors"),
       apiFetch<Bootstrap>("/masters/bootstrap"),
     ]);
     setTrucks(t);
-    setCalendar(cal);
     setRentals(rn);
     setDebitNotes(dn);
     setVendors(v);
@@ -164,8 +157,21 @@ export default function FleetPage() {
     if (ms.teams.length && !teamId) setTeamId(ms.teams[0].id);
   }
 
+  async function loadCalendar() {
+    const q = new URLSearchParams({ view: calView, target_date: attDate });
+    if (filterVendor) q.set("vendor_id", filterVendor);
+    if (filterTeam) q.set("team_id", filterTeam);
+    if (filterTruck) q.set("truck_id", filterTruck);
+    const cal = await apiFetch<CalendarResponse>(`/attendance/calendar?${q.toString()}`);
+    setCalendar(cal);
+  }
+
   useEffect(() => {
-    loadAll().catch((e) => setErr(e.message));
+    loadBase().catch((e) => setErr(e.message));
+  }, []);
+
+  useEffect(() => {
+    loadCalendar().catch((e) => setErr(e.message));
   }, [calView, filterVendor, filterTeam, filterTruck, attDate]);
 
   async function submitAttendance(e: React.FormEvent) {
@@ -186,7 +192,7 @@ export default function FleetPage() {
       });
       setMsg("Attendance recorded & daily rental/deductions recalculated.");
       setReason("");
-      await loadAll();
+      await Promise.all([loadBase(), loadCalendar()]);
     } catch (e) {
       setErr(e instanceof Error ? e.message : "Failed to save attendance");
     }
@@ -211,7 +217,7 @@ export default function FleetPage() {
       setShowNewTruck(false);
       setVehNo("");
       setMsg("Vehicle onboarded.");
-      await loadAll();
+      await Promise.all([loadBase(), loadCalendar()]);
     } catch (e) {
       setErr(e instanceof Error ? e.message : "Failed to onboard vehicle");
     }
@@ -318,7 +324,12 @@ export default function FleetPage() {
           </div>
 
           {/* Desktop Calendar Grid */}
-          {calendar && (
+          {!calendar ? (
+            <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2 animate-pulse">
+              <div className="h-5 w-48 bg-slate-200 rounded" />
+              <div className="h-24 bg-slate-100 rounded" />
+            </div>
+          ) : (
             <>
               <div className="hidden md:block bg-white border border-slate-200 rounded-xl overflow-x-auto">
                 <table className="w-full text-left text-xs">
