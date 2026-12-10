@@ -144,10 +144,35 @@ def list_trucks(
     if team_id:
         stmt = stmt.where(Truck.team_id == team_id)
     trucks = db.scalars(stmt.order_by(Truck.vehicle_number)).all()
-    vendors = {v.id: v for v in db.scalars(select(Vendor).where(Vendor.tenant_id == user.tenant_id)).all()}
-    teams = {tm.id: tm.name for tm in db.scalars(select(Team).where(Team.tenant_id == user.tenant_id)).all()}
+    if not trucks:
+        return []
+
+    vendor_ids = list({t.vendor_id for t in trucks})
+    team_ids = list({t.team_id for t in trucks if t.team_id})
+    truck_ids = [t.id for t in trucks]
+
+    vendors = {
+        v.id: v
+        for v in db.scalars(
+            select(Vendor).where(Vendor.tenant_id == user.tenant_id, Vendor.id.in_(vendor_ids))
+        ).all()
+    }
+    teams = (
+        {
+            tm.id: tm.name
+            for tm in db.scalars(
+                select(Team).where(Team.tenant_id == user.tenant_id, Team.id.in_(team_ids))
+            ).all()
+        }
+        if team_ids
+        else {}
+    )
     contracts = db.scalars(
-        select(TruckContract).where(TruckContract.tenant_id == user.tenant_id, TruckContract.status == "ACTIVE")
+        select(TruckContract).where(
+            TruckContract.tenant_id == user.tenant_id,
+            TruckContract.truck_id.in_(truck_ids),
+            TruckContract.status == "ACTIVE",
+        )
     ).all()
     contract_by_truck = {c.truck_id: c for c in contracts}
 

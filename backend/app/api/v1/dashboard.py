@@ -1,7 +1,7 @@
 from datetime import date
 from decimal import Decimal
 from fastapi import APIRouter, Depends
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from app.core.security import CurrentUser, get_current_user
@@ -17,14 +17,17 @@ router = APIRouter(tags=["Dashboard"])
 @router.get("/dashboard/summary")
 def dashboard_summary(user: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> dict:
     today = date.today()
-    trucks = db.scalars(select(Truck).where(Truck.tenant_id == user.tenant_id)).all()
-    att_today = db.scalars(
-        select(Attendance).where(Attendance.tenant_id == user.tenant_id, Attendance.attendance_date == today)
+    truck_rows = db.execute(select(Truck.id, Truck.status).where(Truck.tenant_id == user.tenant_id)).all()
+    att_rows = db.execute(
+        select(Attendance.truck_id, Attendance.status).where(
+            Attendance.tenant_id == user.tenant_id,
+            Attendance.attendance_date == today,
+        )
     ).all()
-    att_by_truck = {a.truck_id: a for a in att_today}
+    att_by_truck = {truck_id: att_status for truck_id, att_status in att_rows}
 
     fleet_status = {
-        "total_trucks": len(trucks),
+        "total_trucks": len(truck_rows),
         "PRESENT_WORKING": 0,
         "PRESENT_IDLE": 0,
         "ABSENT": 0,
@@ -33,45 +36,68 @@ def dashboard_summary(user: CurrentUser = Depends(get_current_user), db: Session
         "STANDBY": 0,
         "MISSING_ATTENDANCE": 0,
     }
-    for t in trucks:
-        if t.status != "ACTIVE":
+    for truck_id, truck_status in truck_rows:
+        if truck_status != "ACTIVE":
             continue
-        rec = att_by_truck.get(t.id)
-        if not rec:
+        att_status = att_by_truck.get(truck_id)
+        if not att_status:
             fleet_status["MISSING_ATTENDANCE"] += 1
         else:
-            fleet_status[rec.status] = fleet_status.get(rec.status, 0) + 1
+            fleet_status[att_status] = fleet_status.get(att_status, 0) + 1
 
-    # Financial queue totals
-    open_obls = db.scalars(
-        select(FinancialObligation).where(
-            FinancialObligation.tenant_id == user.tenant_id,
-            FinancialObligation.status.in_(["OPEN", "PARTIALLY_SETTLED"]),
-        )
-    ).all()
+    # Financial queue totals aggregated in SQL
     queue_totals = {
         "VENDOR_PAYABLE": 0.0,
         "REIMBURSEMENT": 0.0,
         "CUSTOMER_RECEIVABLE": 0.0,
         "COMPANY_EXPENSE": 0.0,
     }
-    for o in open_obls:
-        queue_totals[o.queue_type] = queue_totals.get(o.queue_type, 0.0) + float(o.outstanding_amount)
-
-    pending_central_ops = db.scalar(
-        select(func.count())
-        .select_from(Trip)
-        .where(
-            Trip.tenant_id == user.tenant_id,
-            Trip.verification_status.in_(["PENDING_CENTRAL_OPS", "IN_REVIEW", "PARTIALLY_APPROVED", "ESCALATED"]),
+    obl_aggs = db.execute(
+        select(
+            FinancialObligation.queue_type,
+            func.coalesce(func.sum(FinancialObligation.outstanding_amount), 0),
         )
-    ) or 0
+        .where(
+            FinancialObligation.tenant_id == user.tenant_id,
+            FinancialObligation.status.in_(["OPEN", "PARTIALLY_SETTLED"]),
+        )
+        .group_by(FinancialObligation.queue_type)
+    ).all()
+    for queue_type, total_outstanding in obl_aggs:
+        queue_totals[queue_type] = float(total_outstanding or 0)
 
-    open_trips_financial = db.scalar(
-        select(func.count())
-        .select_from(Trip)
-        .where(Trip.tenant_id == user.tenant_id, Trip.financial_status != "CLOSED", Trip.operational_status != "CANCELLED")
-    ) or 0
+    trip_counts = db.execute(
+        select(
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            Trip.verification_status.in_(
+                                ["PENDING_CENTRAL_OPS", "IN_REVIEW", "PARTIALLY_APPROVED", "ESCALATED"]
+                            ),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            (Trip.financial_status != "CLOSED") & (Trip.operational_status != "CANCELLED"),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+        ).where(Trip.tenant_id == user.tenant_id)
+    ).first()
+    pending_central_ops = int(trip_counts[0] or 0) if trip_counts else 0
+    open_trips_financial = int(trip_counts[1] or 0) if trip_counts else 0
 
     exceptions = db.scalars(
         select(OperationalException)
@@ -121,6 +147,10 @@ def my_tasks(user: CurrentUser = Depends(get_current_user), db: Session = Depend
         trip_ids = list({a.trip_id for a in my_assigns})
         if trip_ids:
             trips_map = {t.id: t for t in db.scalars(select(Trip).where(Trip.id.in_(trip_ids))).all()}
+            cols_by_trip = {
+                c.trip_id: c
+                for c in db.scalars(select(Collection).where(Collection.trip_id.in_(trip_ids))).all()
+            }
             for a in my_assigns:
                 t = trips_map.get(a.trip_id)
                 if not t or t.operational_status == "CANCELLED":
@@ -134,7 +164,7 @@ def my_tasks(user: CurrentUser = Depends(get_current_user), db: Session = Depend
                         "priority": "HIGH",
                     })
                 if a.responsibility == "CUSTOMER_COLLECTION" and Decimal(t.expected_revenue_amt) > 0:
-                    col = db.scalar(select(Collection).where(Collection.trip_id == t.id))
+                    col = cols_by_trip.get(t.id)
                     if col and col.status != "COLLECTED":
                         tasks.append({
                             "type": "COLLECTION_PENDING",

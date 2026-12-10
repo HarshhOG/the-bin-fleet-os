@@ -2,18 +2,26 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.security import CurrentUser, hash_password, require_admin, require_permission
 from app.db.session import get_db
 from app.models.finance import ExpenseCategory, PeriodLock
 from app.models.fleet import Driver, Vendor
-from app.models.tenant import Employee, Permission, Role, RolePermission, Team, User, UserRole
+from app.models.tenant import Employee, Permission, Role, RolePermission, Team, User, UserRole, Warehouse
 from app.services.config_service import get_config_history, list_all_active_configs, update_config_version
 from app.services.workflow_engine import record_audit_log
 
 router = APIRouter(prefix="/admin", tags=["Admin Configuration Centre"])
+
+
+def _assert_tenant_ref(db: Session, model: type, record_id: str | None, tenant_id: str, label: str) -> None:
+    if not record_id:
+        return
+    rec = db.get(model, record_id)
+    if not rec or getattr(rec, "tenant_id", None) != tenant_id:
+        raise HTTPException(status_code=404, detail=f"{label} not found")
 
 
 class ConfigUpdateRequest(BaseModel):
@@ -193,6 +201,8 @@ def create_team(
     user: CurrentUser = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> dict:
+    _assert_tenant_ref(db, Employee, payload.team_lead_emp_id, user.tenant_id, "Team lead employee")
+    _assert_tenant_ref(db, Warehouse, payload.warehouse_id, user.tenant_id, "Warehouse")
     team = Team(
         tenant_id=user.tenant_id,
         team_code=payload.team_code.strip().upper(),
@@ -230,6 +240,8 @@ def update_team(
     team = db.get(Team, team_id)
     if not team or team.tenant_id != user.tenant_id:
         raise HTTPException(status_code=404, detail="Team not found")
+    _assert_tenant_ref(db, Employee, payload.team_lead_emp_id, user.tenant_id, "Team lead employee")
+    _assert_tenant_ref(db, Warehouse, payload.warehouse_id, user.tenant_id, "Warehouse")
     for field in ("name", "department", "team_lead_emp_id", "warehouse_id", "is_active"):
         val = getattr(payload, field)
         if val is not None:
@@ -355,6 +367,10 @@ def create_user(
     if "SUPER_ADMIN" in payload.role_codes and not user.is_super_admin:
         raise HTTPException(status_code=403, detail="Only Super Admin can assign SUPER_ADMIN role")
 
+    _assert_tenant_ref(db, Team, payload.team_id, user.tenant_id, "Team")
+    _assert_tenant_ref(db, Warehouse, payload.primary_warehouse_id, user.tenant_id, "Warehouse")
+    _assert_tenant_ref(db, Vendor, payload.vendor_id, user.tenant_id, "Vendor")
+
     roles = db.scalars(
         select(Role).where(Role.tenant_id == user.tenant_id, Role.role_code.in_(payload.role_codes))
     ).all()
@@ -375,7 +391,7 @@ def create_user(
     for r in roles:
         db.add(UserRole(user_id=new_user.id, role_id=r.id))
 
-    emp_count = len(db.scalars(select(Employee).where(Employee.tenant_id == user.tenant_id)).all())
+    emp_count = db.scalar(select(func.count()).select_from(Employee).where(Employee.tenant_id == user.tenant_id)) or 0
     emp = Employee(
         tenant_id=user.tenant_id,
         user_id=new_user.id,
@@ -416,6 +432,8 @@ def update_user(
     target = db.get(User, target_user_id)
     if not target or target.tenant_id != user.tenant_id:
         raise HTTPException(status_code=404, detail="User not found")
+    if payload.team_id:
+        _assert_tenant_ref(db, Team, payload.team_id, user.tenant_id, "Team")
 
     if payload.status is not None:
         target.status = payload.status
@@ -536,6 +554,7 @@ def admin_create_driver(
     user: CurrentUser = Depends(require_permission("fleet.truck.manage")),
     db: Session = Depends(get_db),
 ) -> dict:
+    _assert_tenant_ref(db, Vendor, payload.vendor_id, user.tenant_id, "Vendor")
     drv = Driver(tenant_id=user.tenant_id, **payload.model_dump(), is_active=True)
     db.add(drv)
     db.commit()

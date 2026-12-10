@@ -18,7 +18,7 @@ import {
   Wallet,
   X,
 } from "lucide-react";
-import { apiFetch, clearSession, getStoredUser, SessionUser } from "@/lib/api";
+import { apiFetch, clearSession, getValidatedSession, SessionUser } from "@/lib/api";
 
 interface IdleAlertItem {
   id: string;
@@ -53,6 +53,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
   const [user, setUser] = useState<SessionUser | null>(null);
+  const [sessionKey, setSessionKey] = useState("");
   const [ready, setReady] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
 
@@ -65,30 +66,59 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [submittingReason, setSubmittingReason] = useState(false);
 
   useEffect(() => {
-    const stored = getStoredUser();
-    if (!stored && !pathname.startsWith("/login")) {
-      router.replace("/login");
+    setMobileOpen(false);
+    if (pathname.startsWith("/login")) {
+      setReady(true);
       return;
     }
-    setUser(stored);
-    setReady(true);
-    setMobileOpen(false);
+
+    function syncValidatedSession() {
+      const validated = getValidatedSession();
+      if (!validated) {
+        setUser(null);
+        setSessionKey("");
+        setOpenAlerts([]);
+        setIdleReasons([]);
+        setReady(false);
+        router.replace("/login");
+        return;
+      }
+      setUser((prev) =>
+        prev && prev.id === validated.user.id && prev.tenant_id === validated.user.tenant_id
+          ? prev
+          : validated.user,
+      );
+      setSessionKey((prev) => (prev === validated.scopeKey ? prev : validated.scopeKey));
+      setReady(true);
+    }
+
+    syncValidatedSession();
+    window.addEventListener("focus", syncValidatedSession);
+    return () => window.removeEventListener("focus", syncValidatedSession);
   }, [pathname, router]);
 
   useEffect(() => {
-    if (!ready || !user || pathname.startsWith("/login")) return;
-    if (user.roles.includes("VENDOR")) return;
+    if (!ready || !sessionKey || pathname.startsWith("/login")) return;
+    if (user?.roles.includes("VENDOR")) return;
 
+    let cancelled = false;
     Promise.all([
       apiFetch<IdleAlertItem[]>("/attendance/idle-alerts?status=OPEN").catch(() => []),
       apiFetch<{ configurable_options?: { idle_reasons?: IdleReasonOpt[] } }>("/masters/bootstrap").catch(() => null),
     ]).then(([alerts, boot]) => {
+      if (cancelled) return;
       setOpenAlerts(alerts);
       const reasons = boot?.configurable_options?.idle_reasons || [];
       setIdleReasons(reasons);
-      if (reasons.length && !selectedReason) setSelectedReason(reasons[0].code);
+      if (reasons.length) {
+        setSelectedReason((prev) => prev || reasons[0].code);
+      }
     });
-  }, [ready, user, pathname]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [ready, sessionKey]);
 
   async function submitPopupIdleReason(e: React.FormEvent) {
     e.preventDefault();
@@ -118,11 +148,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     return <>{children}</>;
   }
 
-  if (!ready) {
-    return <div className="min-h-screen flex items-center justify-center text-sm text-slate-500">Loading THE BIN Fleet OS...</div>;
+  if (!ready || !user || !sessionKey) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F8FAFC] text-sm text-slate-500">
+        Verifying session...
+      </div>
+    );
   }
 
-  const isAdmin = Boolean(user?.roles.some((r) => ["SUPER_ADMIN", "ADMIN", "TENANT_ADMIN"].includes(r)));
+  const isAdmin = Boolean(user.roles.some((r) => ["SUPER_ADMIN", "ADMIN", "TENANT_ADMIN"].includes(r)));
   const visibleNav = NAV_ITEMS.filter((item) => !item.adminOnly || isAdmin);
   const currentReasonObj = idleReasons.find((r) => r.code === selectedReason);
   const activeIdleAlert = openAlerts[0] || null;
@@ -166,7 +200,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <span className="font-bold tracking-wider text-sm">THE BIN FLEET OS</span>
           </div>
           <p className="text-[10px] tracking-[0.16em] text-slate-400 mt-1 uppercase">Question. Simplify. Build.</p>
-          <p className="text-xs text-slate-400 mt-2 truncate">{user?.tenant_name}</p>
+          <p className="text-xs text-slate-400 mt-2 truncate">{user.tenant_name}</p>
         </div>
 
         <nav className="flex-1 p-3 space-y-1">
@@ -193,13 +227,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
         <div className="p-4 border-t border-slate-800 flex items-center justify-between gap-2">
           <div className="min-w-0">
-            <div className="text-sm font-semibold truncate">{user?.full_name}</div>
-            <div className="text-[11px] text-slate-400 truncate">{user?.roles.join(", ")}</div>
+            <div className="text-sm font-semibold truncate">{user.full_name}</div>
+            <div className="text-[11px] text-slate-400 truncate">{user.roles.join(", ")}</div>
           </div>
           <button
             onClick={() => {
               clearSession();
-              router.push("/login");
+              setUser(null);
+              setSessionKey("");
+              setOpenAlerts([]);
+              setIdleReasons([]);
+              setReady(false);
+              router.replace("/login");
             }}
             title="Sign out"
             className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"

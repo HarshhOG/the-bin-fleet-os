@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -7,6 +7,7 @@ from app.core.security import (
     CurrentUser,
     create_access_token,
     get_current_user,
+    require_permission,
     verify_password,
 )
 from app.db.session import get_db
@@ -14,9 +15,18 @@ from app.models.finance import ExpenseCategory, PaymentMode
 from app.models.fleet import Customer, Driver
 from app.models.ops import AuditLog
 from app.models.tenant import Employee, Permission, Role, RolePermission, Team, Tenant, User, UserRole, Warehouse
-from app.services.config_service import get_effective_config
+from app.services.config_service import get_effective_configs_bulk
 
 router = APIRouter(tags=["Auth & Masters"])
+
+BOOTSTRAP_CONFIG_KEYS: list[tuple[str, str]] = [
+    ("ATTENDANCE_POLICY", "attendance_statuses"),
+    ("IDLE_POLICY", "idle_reasons"),
+    ("PAYMENT_TERMS", "payment_terms"),
+    ("COLLECTION_PARTIES", "collection_and_payment_parties"),
+    ("VEHICLE_TYPES", "vehicle_types"),
+    ("SLA_RULES", "sla_defaults"),
+]
 
 
 class LoginRequest(BaseModel):
@@ -27,36 +37,37 @@ class LoginRequest(BaseModel):
 
 @router.post("/auth/login")
 def login(payload: LoginRequest, db: Session = Depends(get_db)) -> dict:
-    stmt = select(User).where(User.email == payload.email.strip().lower())
+    stmt = (
+        select(User, Employee, Tenant)
+        .outerjoin(Employee, Employee.user_id == User.id)
+        .join(Tenant, Tenant.id == User.tenant_id)
+        .where(User.email == payload.email.strip().lower())
+    )
     if payload.tenant_code:
-        tenant = db.scalar(select(Tenant).where(Tenant.tenant_code == payload.tenant_code))
-        if not tenant:
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid tenant or credentials")
-        stmt = stmt.where(User.tenant_id == tenant.id)
+        stmt = stmt.where(Tenant.tenant_code == payload.tenant_code)
 
-    user = db.scalar(stmt)
-    if not user or not verify_password(payload.password, user.password_hash):
+    row = db.execute(stmt).first()
+    if not row:
+        detail = "Invalid tenant or credentials" if payload.tenant_code else "Invalid email or password"
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
+
+    user, emp, tenant = row
+    if not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password")
     if user.status != "ACTIVE":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"Account is {user.status}")
 
-    roles_rows = db.scalars(
-        select(Role).join(UserRole, UserRole.role_id == Role.id).where(UserRole.user_id == user.id)
+    rp_rows = db.execute(
+        select(Role.role_code, Permission.permission_code)
+        .select_from(UserRole)
+        .join(Role, Role.id == UserRole.role_id)
+        .outerjoin(RolePermission, RolePermission.role_id == Role.id)
+        .outerjoin(Permission, Permission.id == RolePermission.permission_id)
+        .where(UserRole.user_id == user.id)
     ).all()
-    role_codes = [r.role_code for r in roles_rows]
-    role_ids = [r.id for r in roles_rows]
+    role_codes = list(dict.fromkeys(r_code for r_code, _ in rp_rows))
+    perm_codes = sorted({p_code for _, p_code in rp_rows if p_code is not None})
 
-    perm_codes: list[str] = []
-    if role_ids:
-        perms = db.scalars(
-            select(Permission)
-            .join(RolePermission, RolePermission.permission_id == Permission.id)
-            .where(RolePermission.role_id.in_(role_ids))
-        ).all()
-        perm_codes = sorted({p.permission_code for p in perms})
-
-    emp = db.scalar(select(Employee).where(Employee.user_id == user.id))
-    tenant = db.get(Tenant, user.tenant_id)
     token = create_access_token(
         user_id=user.id,
         tenant_id=user.tenant_id,
@@ -104,7 +115,12 @@ def get_me(user: CurrentUser = Depends(get_current_user), db: Session = Depends(
 
 
 @router.get("/masters/bootstrap")
-def get_masters_bootstrap(user: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> dict:
+def get_masters_bootstrap(
+    response: Response,
+    user: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    response.headers["Cache-Control"] = "private, no-store"
     warehouses = db.scalars(select(Warehouse).where(Warehouse.tenant_id == user.tenant_id)).all()
     teams = db.scalars(select(Team).where(Team.tenant_id == user.tenant_id, Team.is_active.is_(True))).all()
     employees = db.scalars(select(Employee).where(Employee.tenant_id == user.tenant_id, Employee.is_active.is_(True))).all()
@@ -115,12 +131,13 @@ def get_masters_bootstrap(user: CurrentUser = Depends(get_current_user), db: Ses
     ).all()
     payment_modes = db.scalars(select(PaymentMode).where(PaymentMode.tenant_id == user.tenant_id)).all()
 
-    att_cfg, _ = get_effective_config(db, tenant_id=user.tenant_id, config_group="ATTENDANCE_POLICY", config_key="attendance_statuses")
-    idle_reasons_cfg, _ = get_effective_config(db, tenant_id=user.tenant_id, config_group="IDLE_POLICY", config_key="idle_reasons")
-    pay_terms_cfg, _ = get_effective_config(db, tenant_id=user.tenant_id, config_group="PAYMENT_TERMS", config_key="payment_terms")
-    parties_cfg, _ = get_effective_config(db, tenant_id=user.tenant_id, config_group="COLLECTION_PARTIES", config_key="collection_and_payment_parties")
-    veh_types_cfg, _ = get_effective_config(db, tenant_id=user.tenant_id, config_group="VEHICLE_TYPES", config_key="vehicle_types")
-    sla_cfg, _ = get_effective_config(db, tenant_id=user.tenant_id, config_group="SLA_RULES", config_key="sla_defaults")
+    configs = get_effective_configs_bulk(db, tenant_id=user.tenant_id, keys=BOOTSTRAP_CONFIG_KEYS)
+    att_cfg, _ = configs[("ATTENDANCE_POLICY", "attendance_statuses")]
+    idle_reasons_cfg, _ = configs[("IDLE_POLICY", "idle_reasons")]
+    pay_terms_cfg, _ = configs[("PAYMENT_TERMS", "payment_terms")]
+    parties_cfg, _ = configs[("COLLECTION_PARTIES", "collection_and_payment_parties")]
+    veh_types_cfg, _ = configs[("VEHICLE_TYPES", "vehicle_types")]
+    sla_cfg, _ = configs[("SLA_RULES", "sla_defaults")]
 
     return {
         "warehouses": [{"id": w.id, "code": w.warehouse_code, "name": w.name, "city": w.city} for w in warehouses],
@@ -174,7 +191,7 @@ def list_audit_logs(
     entity_type: str | None = None,
     entity_id: str | None = None,
     limit: int = 50,
-    user: CurrentUser = Depends(get_current_user),
+    user: CurrentUser = Depends(require_permission("admin.audit_logs.view")),
     db: Session = Depends(get_db),
 ) -> list[dict]:
     stmt = select(AuditLog).where(AuditLog.tenant_id == user.tenant_id)

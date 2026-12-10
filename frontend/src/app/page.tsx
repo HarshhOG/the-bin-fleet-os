@@ -30,21 +30,73 @@ interface TaskItem {
   priority: string;
 }
 
+function DashboardSkeleton() {
+  return (
+    <div className="space-y-6 animate-pulse" aria-busy="true" aria-label="Loading Fleet Control Tower">
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+        <div className="space-y-2">
+          <div className="h-7 w-56 bg-slate-200 rounded" />
+          <div className="h-4 w-80 bg-slate-200 rounded" />
+        </div>
+        <div className="flex gap-2">
+          <div className="h-9 w-28 bg-slate-200 rounded-lg" />
+          <div className="h-9 w-32 bg-slate-200 rounded-lg" />
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
+        {Array.from({ length: 7 }).map((_, i) => (
+          <div key={i} className="bg-white border border-slate-200 rounded-xl p-3.5 h-20 space-y-2">
+            <div className="h-3 w-16 bg-slate-200 rounded" />
+            <div className="h-7 w-10 bg-slate-200 rounded" />
+          </div>
+        ))}
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        {Array.from({ length: 4 }).map((_, i) => (
+          <div key={i} className="bg-white border border-slate-200 rounded-xl p-4 h-24 space-y-2">
+            <div className="h-3 w-32 bg-slate-200 rounded" />
+            <div className="h-6 w-24 bg-slate-200 rounded" />
+            <div className="h-3 w-40 bg-slate-100 rounded" />
+          </div>
+        ))}
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-white border border-slate-200 rounded-xl p-5 h-44" />
+        <div className="bg-white border border-slate-200 rounded-xl p-5 h-44" />
+      </div>
+    </div>
+  );
+}
+
 export default function DashboardPage() {
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
-  const [tasks, setTasks] = useState<TaskItem[]>([]);
+  const [tasks, setTasks] = useState<TaskItem[] | null>(null);
   const [error, setError] = useState("");
 
   useEffect(() => {
-    Promise.all([
-      apiFetch<DashboardSummary>("/dashboard/summary"),
-      apiFetch<{ tasks: TaskItem[] }>("/me/tasks"),
-    ])
-      .then(([s, t]) => {
-        setSummary(s);
-        setTasks(t.tasks);
+    let cancelled = false;
+    apiFetch<DashboardSummary>("/dashboard/summary")
+      .then((s) => {
+        if (!cancelled) setSummary(s);
       })
-      .catch((e) => setError(e instanceof Error ? e.message : "Failed to load dashboard"));
+      .catch((e) => {
+        if (!cancelled) setError(e instanceof Error ? e.message : "Failed to load dashboard");
+      });
+
+    apiFetch<{ tasks: TaskItem[] }>("/me/tasks")
+      .then((t) => {
+        if (!cancelled) setTasks(t.tasks);
+      })
+      .catch(() => {
+        if (!cancelled) setTasks([]);
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   if (error) {
@@ -52,7 +104,7 @@ export default function DashboardPage() {
   }
 
   if (!summary) {
-    return <div className="text-sm text-slate-500">Loading Fleet Control Tower...</div>;
+    return <DashboardSkeleton />;
   }
 
   const fs = summary.fleet_status;
@@ -125,10 +177,15 @@ export default function DashboardPage() {
           <div className="flex items-center justify-between mb-4">
             <h2 className="font-semibold text-slate-900 flex items-center gap-2">
               <Clock className="w-4 h-4 text-emerald-600" />
-              My Action Queue ({tasks.length})
+              My Action Queue ({tasks ? tasks.length : "…"})
             </h2>
           </div>
-          {tasks.length === 0 ? (
+          {tasks === null ? (
+            <div className="space-y-2 animate-pulse py-2">
+              <div className="h-12 bg-slate-100 rounded-lg" />
+              <div className="h-12 bg-slate-100 rounded-lg" />
+            </div>
+          ) : tasks.length === 0 ? (
             <div className="text-sm text-slate-500 flex items-center gap-2 py-6">
               <CheckCircle2 className="w-4 h-4 text-emerald-600" /> No pending tasks assigned to your account.
             </div>
