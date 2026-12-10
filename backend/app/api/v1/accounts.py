@@ -81,12 +81,35 @@ def get_accounts_queue(
     if status:
         stmt = stmt.where(FinancialObligation.status == status)
     obls = db.scalars(stmt.order_by(FinancialObligation.created_at.desc())).all()
+    if not obls:
+        return []
 
-    vendors = {v.id: v.business_name for v in db.scalars(select(Vendor).where(Vendor.tenant_id == user.tenant_id)).all()}
-    customers = {c.id: c.legal_name for c in db.scalars(select(Customer).where(Customer.tenant_id == user.tenant_id)).all()}
-    employees = {e.id: e.full_name for e in db.scalars(select(Employee).where(Employee.tenant_id == user.tenant_id)).all()}
-    drivers = {d.id: d.full_name for d in db.scalars(select(Driver).where(Driver.tenant_id == user.tenant_id)).all()}
-    trips = {t.id: t.trip_code for t in db.scalars(select(Trip).where(Trip.tenant_id == user.tenant_id)).all()}
+    vendor_ids = list({o.vendor_id for o in obls if o.vendor_id})
+    customer_ids = list({o.customer_id for o in obls if o.customer_id})
+    employee_ids = list({o.employee_id for o in obls if o.employee_id})
+    driver_ids = list({o.driver_id for o in obls if o.driver_id})
+    trip_ids = list({o.trip_id for o in obls if o.trip_id})
+
+    vendors = (
+        {v.id: v.business_name for v in db.scalars(select(Vendor).where(Vendor.tenant_id == user.tenant_id, Vendor.id.in_(vendor_ids))).all()}
+        if vendor_ids else {}
+    )
+    customers = (
+        {c.id: c.legal_name for c in db.scalars(select(Customer).where(Customer.tenant_id == user.tenant_id, Customer.id.in_(customer_ids))).all()}
+        if customer_ids else {}
+    )
+    employees = (
+        {e.id: e.full_name for e in db.scalars(select(Employee).where(Employee.tenant_id == user.tenant_id, Employee.id.in_(employee_ids))).all()}
+        if employee_ids else {}
+    )
+    drivers = (
+        {d.id: d.full_name for d in db.scalars(select(Driver).where(Driver.tenant_id == user.tenant_id, Driver.id.in_(driver_ids))).all()}
+        if driver_ids else {}
+    )
+    trips = (
+        {t.id: t.trip_code for t in db.scalars(select(Trip).where(Trip.tenant_id == user.tenant_id, Trip.id.in_(trip_ids))).all()}
+        if trip_ids else {}
+    )
 
     def _party_name(o: FinancialObligation) -> str:
         if o.vendor_id and o.vendor_id in vendors:
@@ -128,7 +151,13 @@ def list_payments(
     rows = db.scalars(
         select(Payment).where(Payment.tenant_id == user.tenant_id).order_by(Payment.payment_date.desc(), Payment.created_at.desc())
     ).all()
-    modes = {m.id: m.mode_name for m in db.scalars(select(PaymentMode).where(PaymentMode.tenant_id == user.tenant_id)).all()}
+    if not rows:
+        return []
+    mode_ids = list({p.payment_mode_id for p in rows if p.payment_mode_id})
+    modes = (
+        {m.id: m.mode_name for m in db.scalars(select(PaymentMode).where(PaymentMode.tenant_id == user.tenant_id, PaymentMode.id.in_(mode_ids))).all()}
+        if mode_ids else {}
+    )
     return [
         {
             "id": p.id,
@@ -322,8 +351,18 @@ def list_collections(
     db: Session = Depends(get_db),
 ) -> list[dict]:
     cols = db.scalars(select(Collection).where(Collection.tenant_id == user.tenant_id)).all()
-    trips = {t.id: t.trip_code for t in db.scalars(select(Trip).where(Trip.tenant_id == user.tenant_id)).all()}
-    customers = {c.id: c.legal_name for c in db.scalars(select(Customer).where(Customer.tenant_id == user.tenant_id)).all()}
+    if not cols:
+        return []
+    trip_ids = list({c.trip_id for c in cols if c.trip_id})
+    customer_ids = list({c.customer_id for c in cols if c.customer_id})
+    trips = (
+        {t.id: t.trip_code for t in db.scalars(select(Trip).where(Trip.tenant_id == user.tenant_id, Trip.id.in_(trip_ids))).all()}
+        if trip_ids else {}
+    )
+    customers = (
+        {c.id: c.legal_name for c in db.scalars(select(Customer).where(Customer.tenant_id == user.tenant_id, Customer.id.in_(customer_ids))).all()}
+        if customer_ids else {}
+    )
     return [
         {
             "id": c.id,

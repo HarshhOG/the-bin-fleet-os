@@ -174,6 +174,10 @@ DEFAULT_CONFIG_SEEDS: list[tuple[str, str, dict[str, Any]]] = [
     ),
 ]
 
+_DEFAULT_SEEDS_MAP: dict[tuple[str, str], dict[str, Any]] = {
+    (group, key): value for group, key, value in DEFAULT_CONFIG_SEEDS
+}
+
 
 def seed_default_configs(db: Session, *, tenant_id: str, created_by: str | None = None) -> None:
     effective_start = datetime(2025, 1, 1, tzinfo=timezone.utc)
@@ -213,6 +217,21 @@ def _ensure_tz(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+def _pick_effective_row(
+    rows: list[SystemConfigVersion],
+    target_dt: datetime,
+) -> SystemConfigVersion | None:
+    for row in rows:
+        eff_from = _ensure_tz(row.effective_from)
+        eff_to = _ensure_tz(row.effective_to) if row.effective_to else None
+        if eff_from <= target_dt and (eff_to is None or eff_to >= target_dt):
+            return row
+    for row in rows:
+        if row.status == "ACTIVE":
+            return row
+    return rows[0] if rows else None
+
+
 def get_effective_config_record(
     db: Session,
     *,
@@ -232,17 +251,7 @@ def get_effective_config_record(
         )
         .order_by(SystemConfigVersion.effective_from.desc(), SystemConfigVersion.version_no.desc())
     ).all()
-
-    for row in rows:
-        eff_from = _ensure_tz(row.effective_from)
-        eff_to = _ensure_tz(row.effective_to) if row.effective_to else None
-        if eff_from <= target_dt and (eff_to is None or eff_to >= target_dt):
-            return row
-    # Fallback to latest active if target_dt predates seeded effective_from
-    for row in rows:
-        if row.status == "ACTIVE":
-            return row
-    return rows[0] if rows else None
+    return _pick_effective_row(list(rows), target_dt)
 
 
 def get_effective_config(
@@ -262,10 +271,47 @@ def get_effective_config(
     )
     if rec:
         return dict(rec.config_value_json), rec.id
-    for g, k, default_val in DEFAULT_CONFIG_SEEDS:
-        if g == config_group and k == config_key:
-            return dict(default_val), None
+    default_val = _DEFAULT_SEEDS_MAP.get((config_group, config_key))
+    if default_val is not None:
+        return dict(default_val), None
     return {}, None
+
+
+def get_effective_configs_bulk(
+    db: Session,
+    *,
+    tenant_id: str,
+    keys: list[tuple[str, str]],
+    as_of: datetime | None = None,
+) -> dict[tuple[str, str], tuple[dict[str, Any], str | None]]:
+    """Resolve multiple effective configs for a tenant in one SQL query."""
+    if not keys:
+        return {}
+    target_dt = _ensure_tz(as_of or datetime.now(timezone.utc))
+    wanted_groups = sorted({g for g, _ in keys})
+    rows = db.scalars(
+        select(SystemConfigVersion)
+        .where(
+            SystemConfigVersion.tenant_id == tenant_id,
+            SystemConfigVersion.config_group.in_(wanted_groups),
+            SystemConfigVersion.status.in_(["ACTIVE", "SUPERSEDED"]),
+        )
+        .order_by(SystemConfigVersion.effective_from.desc(), SystemConfigVersion.version_no.desc())
+    ).all()
+
+    grouped: dict[tuple[str, str], list[SystemConfigVersion]] = {}
+    for row in rows:
+        grouped.setdefault((row.config_group, row.config_key), []).append(row)
+
+    out: dict[tuple[str, str], tuple[dict[str, Any], str | None]] = {}
+    for pair in keys:
+        rec = _pick_effective_row(grouped.get(pair, []), target_dt)
+        if rec:
+            out[pair] = (dict(rec.config_value_json), rec.id)
+        else:
+            default_val = _DEFAULT_SEEDS_MAP.get(pair)
+            out[pair] = (dict(default_val), None) if default_val is not None else ({}, None)
+    return out
 
 
 def update_config_version(
