@@ -39,9 +39,6 @@ jobs:
     environment: dev
     permissions:
       contents: read
-    defaults:
-      run:
-        working-directory: backend
     env:
       APP_ENV: staging
       DATABASE_URL: ${{ secrets.DEV_DATABASE_URL }}
@@ -91,14 +88,17 @@ jobs:
           python-version: "3.12"
 
       - name: Install backend dependencies
+        working-directory: backend
         run: |
           python -m pip install --upgrade pip
           pip install -e .
 
       - name: Validate runtime configuration (check-config)
+        working-directory: backend
         run: python -m app.cli check-config
 
       - name: Verify Alembic head on binos-dev
+        working-directory: backend
         run: |
           CURRENT_REV=$(alembic current)
           HEAD_REV=$(alembic heads)
@@ -110,9 +110,11 @@ jobs:
           fi
 
       - name: Run clean admin bootstrap (bootstrap-prod)
+        working-directory: backend
         run: python -m app.cli bootstrap-prod
 
       - name: Verify clean tenant/admin state and zero demo operational records
+        working-directory: backend
         run: |
           python - << 'PY'
           import os
