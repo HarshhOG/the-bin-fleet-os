@@ -1,7 +1,8 @@
-from sqlalchemy import Boolean, Date, ForeignKey, Index, JSON, SmallInteger, String, Text, UniqueConstraint
+from datetime import datetime
+from sqlalchemy import Boolean, Date, ForeignKey, Index, Integer, JSON, SmallInteger, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin, utc_now
+from app.db.base import Base, TimestampMixin, UTCDateTime, UUIDPrimaryKeyMixin, utc_now
 
 
 class Tenant(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -87,6 +88,8 @@ class User(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     vendor_id: Mapped[str | None] = mapped_column(ForeignKey("vendors.id", use_alter=True, name="fk_users_vendor"))
     mfa_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     failed_attempts: Mapped[int] = mapped_column(SmallInteger, default=0, nullable=False)
+    token_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
     employee: Mapped["Employee | None"] = relationship(back_populates="user", uselist=False, foreign_keys="Employee.user_id")
 

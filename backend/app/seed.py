@@ -3,13 +3,14 @@ from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.bootstrap import ensure_permissions_and_roles
+from app.bootstrap import DEFAULT_LIABILITY_PARTIES, ensure_permissions_and_roles
 from app.core.config import settings
 from app.core.security import hash_password
 from app.models.finance import (
     Collection,
     ExpenseCategory,
     FinancialObligation,
+    LiabilityParty,
     PaymentMode,
     TripExpense,
     TripExpenseRevision,
@@ -116,25 +117,38 @@ def seed_pilot_data(db: Session) -> dict:
     # Seed Admin configurations
     seed_default_configs(db, tenant_id=tenant.id, created_by=user_map["ADMIN"].id)
 
-    # 5. Expense Categories & Payment Modes
+    # 5. Expense Categories, Independent Liability Parties & Payment Modes
     cats = {}
-    for code, name, def_liab in [
-        ("DIESEL", "Diesel", "COMPANY"),
-        ("FUEL", "Fuel", "COMPANY"),
-        ("FASTAG", "FASTag / Toll", "COMPANY"),
-        ("RTO", "RTO", "COMPANY"),
-        ("LOADING", "Loading", "COMPANY"),
-        ("UNLOADING", "Unloading", "COMPANY"),
-        ("DRIVER", "Driver expense", "COMPANY"),
-        ("MISC", "Miscellaneous", "COMPANY"),
-        ("SUSPENSE", "Suspense", "COMPANY"),
-        ("REPAIRS", "Repairs", "VENDOR"),
-        ("OTHER", "Other", "COMPANY"),
+    for code, name in [
+        ("DIESEL", "Diesel"),
+        ("FUEL", "Fuel"),
+        ("FASTAG", "FASTag / Toll"),
+        ("RTO", "RTO"),
+        ("LOADING", "Loading"),
+        ("UNLOADING", "Unloading"),
+        ("DRIVER", "Driver expense"),
+        ("MISC", "Miscellaneous"),
+        ("SUSPENSE", "Suspense"),
+        ("REPAIRS", "Repairs"),
+        ("OTHER", "Other"),
     ]:
-        c = ExpenseCategory(tenant_id=tenant.id, category_code=code, category_name=name, default_liability=def_liab)
+        c = ExpenseCategory(tenant_id=tenant.id, category_code=code, category_name=name, default_liability=None)
         db.add(c)
         db.flush()
         cats[code] = c
+
+    for code, name, ptype, desc in DEFAULT_LIABILITY_PARTIES:
+        db.add(
+            LiabilityParty(
+                tenant_id=tenant.id,
+                party_code=code,
+                party_name=name,
+                party_type=ptype,
+                description=desc,
+                is_system=True,
+                is_active=True,
+            )
+        )
 
     modes = {}
     for code, name, req_utr in [

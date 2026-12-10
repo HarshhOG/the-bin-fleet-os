@@ -86,7 +86,7 @@ jobs:
           import os
           eng = create_engine(os.environ['DATABASE_URL'])
           tables = set(inspect(eng).get_table_names())
-          assert len(tables) == 50, f'Expected 50 tables (49 app + alembic_version), got {len(tables)}'
+          assert len(tables) == 51, f'Expected 51 tables (50 app + alembic_version), got {len(tables)}'
           with eng.connect() as conn:
               assert conn.execute(text('SELECT COUNT(*) FROM vendors')).scalar() == 0
               assert conn.execute(text('SELECT COUNT(*) FROM trucks')).scalar() == 0
