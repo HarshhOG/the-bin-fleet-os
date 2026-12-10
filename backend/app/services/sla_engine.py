@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from app.models.ops import OperationalException
 from app.models.trip import SLABreach, Trip
 from app.services.calculation_engine import q2
-from app.services.config_service import get_effective_config
+from app.services.config_service import get_effective_config, get_effective_config_record
 
 
 def _to_tz(dt: datetime) -> datetime:
@@ -16,17 +16,46 @@ def _to_tz(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+def resolve_trip_sla_and_transit_config(
+    db: Session,
+    *,
+    tenant_id: str,
+    as_of: datetime | None = None,
+) -> tuple[dict, str | None]:
+    """Resolve SLA defaults merged with Transit Rules when Transit Rules were explicitly updated later."""
+    target_dt = _to_tz(as_of or datetime.now(timezone.utc))
+    sla_rec = get_effective_config_record(
+        db, tenant_id=tenant_id, config_group="SLA_RULES", config_key="sla_defaults", as_of=target_dt
+    )
+    transit_rec = get_effective_config_record(
+        db, tenant_id=tenant_id, config_group="TRANSIT_RULES", config_key="transit_defaults", as_of=target_dt
+    )
+    sla_cfg, sla_cfg_id = get_effective_config(
+        db, tenant_id=tenant_id, config_group="SLA_RULES", config_key="sla_defaults", as_of=target_dt
+    )
+    merged = dict(sla_cfg)
+    if transit_rec is not None:
+        transit_newer = (
+            sla_rec is None
+            or (
+                transit_rec.version_no > 1
+                and (sla_rec.version_no == 1 or _to_tz(transit_rec.created_at) >= _to_tz(sla_rec.created_at))
+            )
+        )
+        if transit_newer:
+            t_val = transit_rec.config_value_json
+            if "transit_daily_benchmark_km" in t_val:
+                merged["transit_daily_benchmark_km"] = t_val["transit_daily_benchmark_km"]
+            if "transit_buffer_hours" in t_val:
+                merged["transit_buffer_hours"] = t_val["transit_buffer_hours"]
+            merged["transit_config_version_id"] = transit_rec.id
+    return merged, sla_cfg_id
+
+
 def _trip_sla_config(db: Session, trip: Trip) -> tuple[dict, str | None]:
     if trip.sla_config_snapshot_json:
         return dict(trip.sla_config_snapshot_json), trip.sla_config_version_id
-    cfg, cfg_id = get_effective_config(
-        db,
-        tenant_id=trip.tenant_id,
-        config_group="SLA_RULES",
-        config_key="sla_defaults",
-        as_of=trip.created_at,
-    )
-    return cfg, cfg_id
+    return resolve_trip_sla_and_transit_config(db, tenant_id=trip.tenant_id, as_of=trip.created_at)
 
 
 def compute_cutoff_deadline(reported_at: datetime, cutoff_hour: int, cutoff_minute: int, after_cutoff_hours: int, tz_name: str) -> datetime:
@@ -132,7 +161,6 @@ def evaluate_trip_slas(db: Session, *, trip: Trip, as_of: datetime | None = None
     unloading_deadline: datetime | None = None
     next_load_deadline: datetime | None = None
 
-    # A. Loading SLA
     if trip.reported_at_loading_at:
         loading_deadline = compute_cutoff_deadline(
             trip.reported_at_loading_at,
@@ -156,7 +184,6 @@ def evaluate_trip_slas(db: Session, *, trip: Trip, as_of: datetime | None = None
                 details={"reported_at_loading": _to_tz(trip.reported_at_loading_at).isoformat(), "cutoff_hour": sla_cfg.get("loading_cutoff_hour", 16)},
             )
 
-    # B. Unloading SLA
     if trip.reported_at_unloading_at:
         unloading_deadline = compute_cutoff_deadline(
             trip.reported_at_unloading_at,
@@ -180,7 +207,6 @@ def evaluate_trip_slas(db: Session, *, trip: Trip, as_of: datetime | None = None
                 details={"reported_at_unloading": _to_tz(trip.reported_at_unloading_at).isoformat(), "cutoff_hour": sla_cfg.get("unloading_cutoff_hour", 16)},
             )
 
-    # D. Transit SLA & ETA
     transit_start = trip.in_transit_started_at or trip.vehicle_released_loading_at
     if transit_start and trip.expected_distance_km:
         eta = compute_transit_eta(
@@ -209,7 +235,6 @@ def evaluate_trip_slas(db: Session, *, trip: Trip, as_of: datetime | None = None
                     },
                 )
 
-    # C. Next-load SLA (after unloading & release, next load arranged within configured hours)
     if trip.vehicle_released_unloading_at:
         next_load_hrs = int(sla_cfg.get("next_load_sla_hours", 24))
         next_load_deadline = _to_tz(trip.vehicle_released_unloading_at) + timedelta(hours=next_load_hrs)

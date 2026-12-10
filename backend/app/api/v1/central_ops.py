@@ -5,9 +5,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.api.v1.expenses import _derive_classification, _validate_liability_party
 from app.core.security import CurrentUser, require_permission
 from app.db.session import get_db
-from app.models.finance import TripExpense
+from app.models.finance import ExpenseCategory, TripExpense
 from app.models.fleet import Truck, Vendor
 from app.models.ops import VerificationChecklist, VerificationItem
 from app.models.trip import Trip
@@ -29,6 +30,9 @@ class ChecklistItemUpdate(BaseModel):
 class ExpenseVerifyRequest(BaseModel):
     decision: str  # APPROVED, REJECTED, CORRECTION_REQUIRED, ESCALATED
     approved_amount: Decimal | None = Field(default=None, ge=0)
+    category_id: str | None = None
+    responsible_party: str | None = None
+    paid_by_type: str | None = None
     remarks: str | None = None
 
 
@@ -52,6 +56,8 @@ def central_ops_queue(
         )
         .order_by(Trip.submitted_at.asc().nulls_last(), Trip.booking_date.asc())
     ).all()
+    if not trips:
+        return []
     trucks = {t.id: t for t in db.scalars(select(Truck).where(Truck.tenant_id == user.tenant_id)).all()}
     vendors = {v.id: v for v in db.scalars(select(Vendor).where(Vendor.tenant_id == user.tenant_id)).all()}
 
@@ -93,6 +99,11 @@ def get_trip_checklist(
     db.commit()
     items = db.scalars(select(VerificationItem).where(VerificationItem.checklist_id == checklist.id)).all()
     expenses = db.scalars(select(TripExpense).where(TripExpense.trip_id == trip.id)).all()
+    cat_ids = list({e.category_id for e in expenses})
+    cats = (
+        {c.id: c.category_name for c in db.scalars(select(ExpenseCategory).where(ExpenseCategory.tenant_id == user.tenant_id, ExpenseCategory.id.in_(cat_ids))).all()}
+        if cat_ids else {}
+    )
 
     return {
         "checklist_id": checklist.id,
@@ -115,6 +126,8 @@ def get_trip_checklist(
             {
                 "id": e.id,
                 "expense_code": e.expense_code,
+                "category_id": e.category_id,
+                "category_name": cats.get(e.category_id, ""),
                 "description": e.description,
                 "amount": float(e.amount),
                 "approved_amount": float(e.approved_amount) if e.approved_amount is not None else None,
@@ -177,12 +190,33 @@ def verify_expense_line(
     if not exp or exp.tenant_id != user.tenant_id:
         raise HTTPException(status_code=404, detail="Expense not found")
 
-    old_status = exp.verification_status
+    old_values = {
+        "verification_status": exp.verification_status,
+        "category_id": exp.category_id,
+        "responsible_party": exp.responsible_party,
+        "paid_by_type": exp.paid_by_type,
+    }
+
+    if payload.category_id is not None:
+        cat = db.get(ExpenseCategory, payload.category_id)
+        if not cat or cat.tenant_id != user.tenant_id or not cat.is_active:
+            raise HTTPException(status_code=404, detail="Active expense category not found")
+        exp.category_id = cat.id
+    if payload.responsible_party is not None:
+        exp.responsible_party = _validate_liability_party(db, user.tenant_id, payload.responsible_party)
+    if payload.paid_by_type is not None and payload.paid_by_type.strip():
+        exp.paid_by_type = payload.paid_by_type.strip().upper()
+        exp.classification_type = _derive_classification(exp.paid_by_type)
+        if exp.paid_by_type in ("DRIVER", "EMPLOYEE") and exp.responsible_party != exp.paid_by_type:
+            exp.reimbursement_beneficiary_type = exp.reimbursement_beneficiary_type or exp.paid_by_type
+            exp.reimbursement_beneficiary_id = exp.reimbursement_beneficiary_id or exp.paid_by_id or exp.submitted_by
+
     now = datetime.now(timezone.utc)
     exp.verification_status = payload.decision
     exp.verification_remarks = payload.remarks
     exp.verified_by = user.user_id
     exp.verified_at = now
+    exp.last_modified_by = user.user_id
 
     obligation = None
     if payload.decision == "APPROVED":
@@ -197,7 +231,6 @@ def verify_expense_line(
     else:
         exp.settlement_status = "PENDING_VERIFICATION"
 
-    # Update parent trip verification status reflectively (line-item partial approval support)
     if exp.trip_id:
         trip = db.get(Trip, exp.trip_id)
         if trip:
@@ -216,8 +249,14 @@ def verify_expense_line(
         action="VERIFY_LINE",
         entity_type="TRIP_EXPENSE",
         entity_id=exp.id,
-        old_values={"verification_status": old_status},
-        new_values={"verification_status": exp.verification_status, "approved_amount": str(exp.approved_amount)},
+        old_values=old_values,
+        new_values={
+            "verification_status": exp.verification_status,
+            "approved_amount": str(exp.approved_amount),
+            "category_id": exp.category_id,
+            "responsible_party": exp.responsible_party,
+            "paid_by_type": exp.paid_by_type,
+        },
         reason=payload.remarks,
     )
     db.commit()
@@ -225,6 +264,9 @@ def verify_expense_line(
         "expense_id": exp.id,
         "verification_status": exp.verification_status,
         "approved_amount": float(exp.approved_amount) if exp.approved_amount is not None else None,
+        "category_id": exp.category_id,
+        "responsible_party": exp.responsible_party,
+        "paid_by_type": exp.paid_by_type,
         "obligation_code": obligation.obligation_code if obligation else None,
     }
 

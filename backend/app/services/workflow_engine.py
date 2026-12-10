@@ -204,12 +204,10 @@ def materialize_expense_obligations(db: Session, *, expense: TripExpense, verifi
     liable = expense.responsible_party
     company_names = ("NINJACART", "COMPANY")
 
-    # Vendor funded & vendor liable -> no payable obligation for company
     if paid_by == "VENDOR" and liable == "VENDOR":
         expense.settlement_status = "NOT_APPLICABLE"
         return None
 
-    # Driver or Employee paid on behalf of Company -> Reimbursement queue
     if paid_by in ("DRIVER", "EMPLOYEE") and liable in company_names:
         beneficiary_id = expense.reimbursement_beneficiary_id or expense.paid_by_id or expense.submitted_by
         obl = FinancialObligation(
@@ -251,7 +249,6 @@ def materialize_expense_obligations(db: Session, *, expense: TripExpense, verifi
         expense.settlement_status = "QUEUED_FOR_SETTLEMENT"
         return obl
 
-    # Vendor paid on behalf of Company -> Vendor Payable queue + Vendor Ledger credit
     if paid_by == "VENDOR" and liable in company_names and expense.vendor_id:
         obl = FinancialObligation(
             tenant_id=expense.tenant_id,
@@ -292,7 +289,6 @@ def materialize_expense_obligations(db: Session, *, expense: TripExpense, verifi
         expense.settlement_status = "QUEUED_FOR_SETTLEMENT"
         return obl
 
-    # Company direct payment for Company liability -> Company Expense reconciliation queue
     if paid_by in company_names and liable in company_names:
         obl = FinancialObligation(
             tenant_id=expense.tenant_id,
@@ -317,7 +313,6 @@ def materialize_expense_obligations(db: Session, *, expense: TripExpense, verifi
         expense.settlement_status = "SETTLED"
         return obl
 
-    # Company/Employee/Driver paid on behalf of Vendor -> Vendor recovery debit + Receivable obligation
     if paid_by in (*company_names, "EMPLOYEE", "DRIVER") and liable == "VENDOR" and expense.vendor_id:
         obl = FinancialObligation(
             tenant_id=expense.tenant_id,
@@ -358,7 +353,39 @@ def materialize_expense_obligations(db: Session, *, expense: TripExpense, verifi
         expense.settlement_status = "QUEUED_FOR_SETTLEMENT"
         return obl
 
-    return None
+    # Other configurable liability parties (CUSTOMER, EMPLOYEE, DRIVER, custom party codes)
+    if paid_by == liable:
+        expense.settlement_status = "NOT_APPLICABLE"
+        return None
+
+    trip_customer_id = None
+    if expense.trip_id:
+        linked_trip = db.get(Trip, expense.trip_id)
+        if linked_trip:
+            trip_customer_id = linked_trip.customer_id
+    obl = FinancialObligation(
+        tenant_id=expense.tenant_id,
+        obligation_code=next_code(db, FinancialObligation, expense.tenant_id, "OBL"),
+        queue_type="CUSTOMER_RECEIVABLE" if liable == "CUSTOMER" else "OTHER_RECEIVABLE",
+        obligation_type=f"{liable}_LIABILITY_RECOVERY",
+        direction="RECEIVABLE",
+        party_type=liable,
+        party_id=trip_customer_id or expense.tenant_id,
+        source_entity_type="TRIP_EXPENSE",
+        source_entity_id=expense.id,
+        trip_id=expense.trip_id,
+        truck_id=expense.truck_id,
+        vendor_id=expense.vendor_id,
+        customer_id=trip_customer_id if liable == "CUSTOMER" else None,
+        team_id=expense.team_id,
+        amount_due=approved_amt,
+        amount_settled=Decimal("0.00"),
+        outstanding_amount=approved_amt,
+        status="OPEN",
+    )
+    db.add(obl)
+    expense.settlement_status = "QUEUED_FOR_SETTLEMENT"
+    return obl
 
 
 def allocate_payment_to_obligations(
@@ -408,7 +435,6 @@ def allocate_payment_to_obligations(
         obl.outstanding_amount = q2(Decimal(obl.amount_due) - Decimal(obl.amount_settled))
         obl.status = "SETTLED" if obl.outstanding_amount == Decimal("0.00") else "PARTIALLY_SETTLED"
 
-        # Sync collection if obligation belongs to a customer collection
         if obl.source_entity_type == "TRIP_COLLECTION":
             col = db.get(Collection, obl.source_entity_id)
             if col:
@@ -418,7 +444,6 @@ def allocate_payment_to_obligations(
                 )
                 col.status = "COLLECTED" if col.outstanding_amount <= Decimal("0.00") else "PARTIALLY_COLLECTED"
 
-        # Sync reimbursement claim if applicable
         if obl.source_entity_type == "TRIP_EXPENSE":
             claim = db.scalar(select(EmployeeReimbursement).where(EmployeeReimbursement.obligation_id == obl.id))
             if claim:
@@ -429,7 +454,6 @@ def allocate_payment_to_obligations(
     payment.unallocated_amount = q2(Decimal(payment.amount) - Decimal(payment.allocated_amount))
     payment.status = "ALLOCATED" if payment.unallocated_amount == Decimal("0.00") else "PARTIALLY_ALLOCATED"
 
-    # Post vendor ledger debit if this is a vendor settlement/payment
     if payment.linked_vendor_id and payment.direction == "PAYABLE":
         post_vendor_ledger_entry(
             db,
@@ -486,7 +510,6 @@ def reverse_payment(
                     )
                     col.status = "PENDING" if col.collected_amount == Decimal("0.00") else "PARTIALLY_COLLECTED"
 
-    # Original record preserved; marked REVERSED + counter-entry created
     original_payment.status = "REVERSED"
     counter_payment = Payment(
         tenant_id=original_payment.tenant_id,
@@ -548,11 +571,9 @@ def reverse_payment(
 def evaluate_trip_closure_gates(db: Session, *, trip: Trip) -> dict:
     gates: list[dict] = []
 
-    # 1. Unloading confirmed
     g1 = trip.operational_status in ("UNLOADED", "SUBMITTED", "OPERATIONALLY_COMPLETED") and trip.unloading_completed_at is not None
     gates.append({"code": "UNLOADING_CONFIRMED", "passed": g1, "detail": f"Operational status: {trip.operational_status}"})
 
-    # 2. POD verified
     verified_pod = db.scalar(
         select(TripDocument).where(
             TripDocument.trip_id == trip.id,
@@ -563,7 +584,6 @@ def evaluate_trip_closure_gates(db: Session, *, trip: Trip) -> dict:
     g2 = bool(trip.pod_received and (trip.pod_verified or verified_pod is not None))
     gates.append({"code": "POD_VERIFIED", "passed": g2, "detail": "POD verified" if g2 else "POD pending upload/verification"})
 
-    # 3. Collection received or formally exception-approved
     collections = db.scalars(select(Collection).where(Collection.trip_id == trip.id)).all()
     if not collections and Decimal(trip.expected_revenue_amt) == Decimal("0.00"):
         g3 = True
@@ -578,7 +598,6 @@ def evaluate_trip_closure_gates(db: Session, *, trip: Trip) -> dict:
         g3_detail = "All collections received or exception-approved" if g3 else f"Outstanding ₹{q2(outstanding_sum)} without approved exception"
     gates.append({"code": "COLLECTION_SATISFIED", "passed": g3, "detail": g3_detail})
 
-    # 4. All expense lines reviewed
     unreviewed_exps = db.scalars(
         select(TripExpense).where(
             TripExpense.trip_id == trip.id,
@@ -588,7 +607,6 @@ def evaluate_trip_closure_gates(db: Session, *, trip: Trip) -> dict:
     g4 = len(unreviewed_exps) == 0
     gates.append({"code": "ALL_EXPENSES_REVIEWED", "passed": g4, "detail": f"{len(unreviewed_exps)} unreviewed expense line(s)"})
 
-    # 5 & 6. Obligations reconciled & settled (or exception approved)
     obligations = db.scalars(
         select(FinancialObligation).where(
             FinancialObligation.trip_id == trip.id,
@@ -600,7 +618,6 @@ def evaluate_trip_closure_gates(db: Session, *, trip: Trip) -> dict:
     gates.append({"code": "OBLIGATIONS_RECONCILED", "passed": g5, "detail": f"{len(open_obls)} unreconciled/open obligation(s)"})
     gates.append({"code": "PAYMENTS_SETTLED", "passed": g5, "detail": "All obligations settled or exception-approved" if g5 else "Pending payouts/receipts"})
 
-    # 7. Zero unresolved exceptions
     open_excs = db.scalars(
         select(OperationalException).where(
             OperationalException.tenant_id == trip.tenant_id,
