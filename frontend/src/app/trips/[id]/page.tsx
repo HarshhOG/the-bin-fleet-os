@@ -5,6 +5,7 @@ import { useParams } from "next/navigation";
 import { useEffect, useState } from "react";
 import { CheckCircle2, Clock, Lock, MapPin, XCircle } from "lucide-react";
 import { apiFetch, formatINR } from "@/lib/api";
+import { BootstrapLiabilityShape, resolveEffectiveLiabilityOptions } from "@/lib/adminHelpers";
 
 interface TripDetail {
   trip: {
@@ -53,6 +54,7 @@ interface TripDetail {
   expenses: Array<{
     id: string;
     expense_code: string;
+    category_id: string;
     description: string;
     is_estimated: boolean;
     amount: number;
@@ -77,12 +79,32 @@ interface ReconReport {
   company_payable_amt: number;
   employee_reimbursement_amt: number;
   verification_status: string;
+  lines?: Array<{
+    expense_id: string;
+    expense_code: string;
+    category_name: string;
+    paid_by: string;
+    responsible_party: string;
+    actual: number;
+  }>;
+}
+
+interface Bootstrap extends BootstrapLiabilityShape {
+  expense_categories: Array<{ id: string; code: string; name: string }>;
+  configurable_options: {
+    paid_by_parties: Array<{ code: string; label: string }>;
+    responsible_parties: Array<{ code: string; label: string }>;
+  };
 }
 
 export default function TripDetailPage() {
   const { id } = useParams<{ id: string }>();
   const [data, setData] = useState<TripDetail | null>(null);
   const [recons, setRecons] = useState<ReconReport[]>([]);
+  const [masters, setMasters] = useState<Bootstrap | null>(null);
+  const [expenseOverrides, setExpenseOverrides] = useState<
+    Record<string, { category_id: string; responsible_party: string; paid_by_type: string }>
+  >({});
   const [endKm, setEndKm] = useState("");
   const [locText, setLocText] = useState("");
   const [locOdo, setLocOdo] = useState("");
@@ -91,18 +113,31 @@ export default function TripDetailPage() {
   const [err, setErr] = useState("");
 
   async function load() {
-    const [res, rc] = await Promise.all([
+    const [res, rc, ms] = await Promise.all([
       apiFetch<TripDetail>(`/trips/${id}`),
       apiFetch<ReconReport[]>(`/trips/${id}/reconciliation`).catch(() => []),
+      apiFetch<Bootstrap>("/masters/bootstrap").catch(() => null),
     ]);
     setData(res);
     setRecons(rc);
+    if (ms) setMasters(ms);
+    const nextOv: Record<string, { category_id: string; responsible_party: string; paid_by_type: string }> = {};
+    for (const ex of res.expenses) {
+      nextOv[ex.id] = {
+        category_id: ex.category_id,
+        responsible_party: ex.responsible_party,
+        paid_by_type: ex.paid_by_type,
+      };
+    }
+    setExpenseOverrides(nextOv);
     if (res.trip.ending_km) setEndKm(String(res.trip.ending_km));
   }
 
   useEffect(() => {
     load().catch((e) => setErr(e.message));
   }, [id]);
+
+  const liabilityOptions = resolveEffectiveLiabilityOptions(masters);
 
   async function recordMilestone(code: string) {
     setErr("");
@@ -149,9 +184,20 @@ export default function TripDetailPage() {
     setErr("");
     setMsg("");
     try {
+      const ovList = (data?.expenses || [])
+        .filter((ex) => ex.verification_status !== "APPROVED" && ex.verification_status !== "REJECTED")
+        .map((ex) => ({
+          expense_id: ex.id,
+          category_id: expenseOverrides[ex.id]?.category_id,
+          responsible_party: expenseOverrides[ex.id]?.responsible_party,
+          paid_by_type: expenseOverrides[ex.id]?.paid_by_type,
+        }));
       const r = await apiFetch<ReconReport>(`/trips/${id}/reconciliation`, {
         method: "POST",
-        body: JSON.stringify({ final_odometer_km: endKm ? Number(endKm) : undefined }),
+        body: JSON.stringify({
+          final_odometer_km: endKm ? Number(endKm) : undefined,
+          expense_overrides: ovList,
+        }),
       });
       setMsg(`Reconciliation ${r.reconciliation_code} generated.`);
       await load();
@@ -191,6 +237,9 @@ export default function TripDetailPage() {
   if (!data) return <div className="text-sm text-slate-500">{err || "Loading trip..."}</div>;
   const { trip } = data;
   const completedCodes = new Set(data.milestones.map((m) => m.milestone_code));
+  const editableExpenses = data.expenses.filter(
+    (ex) => ex.verification_status !== "APPROVED" && ex.verification_status !== "REJECTED",
+  );
 
   return (
     <div className="space-y-6">
@@ -214,7 +263,6 @@ export default function TripDetailPage() {
       {msg && <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 px-4 py-2.5 rounded-lg text-sm">{msg}</div>}
       {err && <div className="bg-rose-50 border border-rose-200 text-rose-700 px-4 py-2.5 rounded-lg text-sm">{err}</div>}
 
-      {/* SLA & ETA Banner */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap gap-4 items-center justify-between">
         <div className="flex items-center gap-2 text-xs text-slate-700">
           <Clock className="w-4 h-4 text-[#FF5728]" />
@@ -232,7 +280,6 @@ export default function TripDetailPage() {
         )}
       </div>
 
-      {/* 13-Step Lifecycle + Manual Location */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
           <div className="flex items-center justify-between">
@@ -278,7 +325,6 @@ export default function TripDetailPage() {
           </form>
         </div>
 
-        {/* Reconciliation & Closure */}
         <div className="space-y-4">
           <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
             <div className="flex items-center justify-between">
@@ -287,11 +333,69 @@ export default function TripDetailPage() {
                 Generate Reconciliation
               </button>
             </div>
+
+            {editableExpenses.length > 0 && (
+              <div className="space-y-2 border border-slate-200 rounded-lg p-3 bg-slate-50/70">
+                <div className="text-[11px] font-semibold text-slate-700">
+                  Independent Expense Classification & Liability Review (Unapproved Lines)
+                </div>
+                {editableExpenses.map((ex) => {
+                  const ov = expenseOverrides[ex.id] || {
+                    category_id: ex.category_id,
+                    responsible_party: ex.responsible_party,
+                    paid_by_type: ex.paid_by_type,
+                  };
+                  return (
+                    <div key={ex.id} className="p-2 rounded bg-white border border-slate-200 space-y-1.5">
+                      <div className="text-xs font-semibold text-slate-800">
+                        {ex.expense_code} · {formatINR(ex.amount)} — {ex.description}
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                        <select
+                          value={ov.category_id}
+                          onChange={(e) =>
+                            setExpenseOverrides((p) => ({ ...p, [ex.id]: { ...ov, category_id: e.target.value } }))
+                          }
+                          className="rounded border border-slate-300 px-2 py-1 text-[11px]"
+                        >
+                          {masters?.expense_categories.map((c) => (
+                            <option key={c.id} value={c.id}>{c.name}</option>
+                          ))}
+                        </select>
+                        <select
+                          value={ov.responsible_party}
+                          onChange={(e) =>
+                            setExpenseOverrides((p) => ({ ...p, [ex.id]: { ...ov, responsible_party: e.target.value } }))
+                          }
+                          className="rounded border border-slate-300 px-2 py-1 text-[11px]"
+                        >
+                          {liabilityOptions.map((lp) => (
+                            <option key={lp.code} value={lp.code}>{lp.label}</option>
+                          ))}
+                        </select>
+                        <select
+                          value={ov.paid_by_type}
+                          onChange={(e) =>
+                            setExpenseOverrides((p) => ({ ...p, [ex.id]: { ...ov, paid_by_type: e.target.value } }))
+                          }
+                          className="rounded border border-slate-300 px-2 py-1 text-[11px]"
+                        >
+                          {(masters?.configurable_options.paid_by_parties || []).map((pb) => (
+                            <option key={pb.code} value={pb.code}>{pb.label}</option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
             {recons.length === 0 ? (
               <div className="text-xs text-slate-500">Click Generate Reconciliation to compare estimated vs actual trip expenses.</div>
             ) : (
               recons.map((r) => (
-                <div key={r.id} className="p-3 rounded-lg bg-slate-50 text-xs space-y-1">
+                <div key={r.id} className="p-3 rounded-lg bg-slate-50 text-xs space-y-1.5">
                   <div className="flex justify-between font-bold">
                     <span>{r.reconciliation_code}</span>
                     <span>{r.verification_status}</span>
@@ -304,6 +408,16 @@ export default function TripDetailPage() {
                   <div className="text-slate-600">
                     Vendor Payable: {formatINR(r.vendor_payable_amt)} · Company: {formatINR(r.company_payable_amt)} · Reimburse: {formatINR(r.employee_reimbursement_amt)}
                   </div>
+                  {r.lines && r.lines.length > 0 && (
+                    <div className="pt-1 space-y-1 text-[11px] text-slate-600 border-t border-slate-200">
+                      {r.lines.map((ln) => (
+                        <div key={ln.expense_id} className="flex justify-between">
+                          <span>{ln.expense_code} · {ln.category_name}</span>
+                          <span>{ln.paid_by} → {ln.responsible_party} · {formatINR(ln.actual)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               ))
             )}

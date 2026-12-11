@@ -2,7 +2,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.security import hash_password
-from app.models.finance import ExpenseCategory, PaymentMode
+from app.models.finance import ExpenseCategory, LiabilityParty, PaymentMode
 from app.models.tenant import (
     Employee,
     Permission,
@@ -148,18 +148,27 @@ ROLE_MATRIX = {
     ],
 }
 
-DEFAULT_EXPENSE_CATEGORIES: list[tuple[str, str, str]] = [
-    ("DIESEL", "Diesel", "COMPANY"),
-    ("FUEL", "Fuel", "COMPANY"),
-    ("FASTAG", "FASTag / Toll", "COMPANY"),
-    ("RTO", "RTO", "COMPANY"),
-    ("LOADING", "Loading", "COMPANY"),
-    ("UNLOADING", "Unloading", "COMPANY"),
-    ("DRIVER", "Driver expense", "COMPANY"),
-    ("MISC", "Miscellaneous", "COMPANY"),
-    ("SUSPENSE", "Suspense", "COMPANY"),
-    ("REPAIRS", "Repairs", "VENDOR"),
-    ("OTHER", "Other", "COMPANY"),
+DEFAULT_EXPENSE_CATEGORIES: list[tuple[str, str]] = [
+    ("DIESEL", "Diesel"),
+    ("FUEL", "Fuel"),
+    ("FASTAG", "FASTag / Toll"),
+    ("RTO", "RTO"),
+    ("LOADING", "Loading"),
+    ("UNLOADING", "Unloading"),
+    ("DRIVER", "Driver expense"),
+    ("MISC", "Miscellaneous"),
+    ("SUSPENSE", "Suspense"),
+    ("REPAIRS", "Repairs"),
+    ("OTHER", "Other"),
+]
+
+DEFAULT_LIABILITY_PARTIES: list[tuple[str, str, str, str]] = [
+    ("VENDOR", "Vendor", "VENDOR", "Fleet vendor bears expense liability"),
+    ("COMPANY", "Company", "COMPANY", "Company bears expense liability"),
+    ("CUSTOMER", "Customer", "CUSTOMER", "Customer bears expense liability"),
+    ("EMPLOYEE", "Employee", "EMPLOYEE", "Employee bears expense liability"),
+    ("DRIVER", "Driver", "DRIVER", "Driver bears expense liability"),
+    ("OTHER", "Other Party", "OTHER", "Other configurable financially responsible party"),
 ]
 
 DEFAULT_PAYMENT_MODES: list[tuple[str, str, bool]] = [
@@ -223,8 +232,8 @@ def ensure_permissions_and_roles(db: Session, *, tenant_id: str) -> tuple[dict[s
 
 
 def ensure_reference_master_data(db: Session, *, tenant_id: str) -> None:
-    """Idempotently ensure baseline expense categories and payment modes exist."""
-    for code, name, default_liability in DEFAULT_EXPENSE_CATEGORIES:
+    """Idempotently ensure baseline expense categories, liability parties, and payment modes exist."""
+    for code, name in DEFAULT_EXPENSE_CATEGORIES:
         existing_cat = db.scalar(
             select(ExpenseCategory).where(
                 ExpenseCategory.tenant_id == tenant_id,
@@ -237,7 +246,27 @@ def ensure_reference_master_data(db: Session, *, tenant_id: str) -> None:
                     tenant_id=tenant_id,
                     category_code=code,
                     category_name=name,
-                    default_liability=default_liability,
+                    default_liability=None,
+                )
+            )
+
+    for code, name, party_type, desc in DEFAULT_LIABILITY_PARTIES:
+        existing_lp = db.scalar(
+            select(LiabilityParty).where(
+                LiabilityParty.tenant_id == tenant_id,
+                LiabilityParty.party_code == code,
+            )
+        )
+        if not existing_lp:
+            db.add(
+                LiabilityParty(
+                    tenant_id=tenant_id,
+                    party_code=code,
+                    party_name=name,
+                    party_type=party_type,
+                    description=desc,
+                    is_system=True,
+                    is_active=True,
                 )
             )
 
@@ -298,12 +327,10 @@ def bootstrap_production(
     admin_emp_code: str = "EMP-001",
 ) -> dict:
     """Idempotently bootstrap system RBAC, config, master data, and an initial admin atomically."""
-    # 1. Validate tenant fields before any database reads/writes
     normalized_tenant_code = _validate_non_empty(tenant_code, "tenant_code").upper()
     normalized_legal_name = _validate_non_empty(legal_name, "legal_name")
     normalized_display_name = _validate_non_empty(display_name, "display_name")
 
-    # 2. Read-only check to determine if an initial admin must be created
     existing_tenant = db.scalar(select(Tenant).where(Tenant.tenant_code == normalized_tenant_code))
     existing_admin: User | None = None
     if existing_tenant is not None:
@@ -313,13 +340,14 @@ def bootstrap_production(
             .join(Role, Role.id == UserRole.role_id)
             .where(
                 User.tenant_id == existing_tenant.id,
+                User.status == "ACTIVE",
+                User.deleted_at.is_(None),
                 Role.tenant_id == existing_tenant.id,
                 Role.role_code.in_(("SUPER_ADMIN", "ADMIN")),
             )
             .limit(1)
         )
 
-    # 3. Validate admin credentials before creating or flushing any records
     normalized_email: str | None = None
     validated_password: str | None = None
     normalized_admin_name = (admin_name or "").strip() or "Fleet OS Administrator"
@@ -329,7 +357,6 @@ def bootstrap_production(
         normalized_email = _validate_bootstrap_email(admin_email)
         validated_password = _validate_bootstrap_password(admin_password)
 
-    # 4. Perform all writes inside an atomic transaction that rolls back on any failure
     try:
         tenant = existing_tenant
         created_tenant = False

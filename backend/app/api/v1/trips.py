@@ -13,7 +13,7 @@ from app.models.tenant import Employee, Team
 from app.models.trip import SLABreach, Trip, TripAssignment, TripDocument, TripDriver, TripMilestone, TripStop
 from app.services.calculation_engine import compute_and_upsert_daily_rental, q2
 from app.services.config_service import get_effective_config
-from app.services.sla_engine import compute_transit_eta, evaluate_trip_slas
+from app.services.sla_engine import compute_transit_eta, evaluate_trip_slas, resolve_trip_sla_and_transit_config
 from app.services.workflow_engine import (
     ensure_central_ops_checklist,
     evaluate_trip_closure_gates,
@@ -281,11 +281,9 @@ def create_trip(
     else:
         created_ts = created_ts.astimezone(timezone.utc)
 
-    sla_cfg, sla_cfg_id = get_effective_config(
+    sla_cfg, sla_cfg_id = resolve_trip_sla_and_transit_config(
         db,
         tenant_id=user.tenant_id,
-        config_group="SLA_RULES",
-        config_key="sla_defaults",
         as_of=created_ts,
     )
 
@@ -352,7 +350,6 @@ def create_trip(
     db.add(trip)
     db.flush()
 
-    # Step 1 Milestone
     db.add(
         TripMilestone(
             tenant_id=user.tenant_id,
@@ -618,6 +615,7 @@ def get_trip_detail(
             {
                 "id": e.id,
                 "expense_code": e.expense_code,
+                "category_id": e.category_id,
                 "description": e.description,
                 "is_estimated": e.is_estimated,
                 "amount": float(e.amount),
@@ -698,7 +696,6 @@ def record_trip_milestone(
         )
         db.add(ms)
 
-    # Update Trip timestamps & operational status
     code = payload.milestone_code
     if code == "VEHICLE_REPORTED_AT_LOADING":
         trip.reported_at_loading_at = occ

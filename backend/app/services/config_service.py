@@ -1,3 +1,4 @@
+from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any
 from sqlalchemy import select
@@ -5,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.models.config import SystemConfigVersion
 from app.models.ops import AuditLog
+from app.models.tenant import Employee, User
 
 DEFAULT_CONFIG_SEEDS: list[tuple[str, str, dict[str, Any]]] = [
     (
@@ -20,6 +22,16 @@ DEFAULT_CONFIG_SEEDS: list[tuple[str, str, dict[str, Any]]] = [
             "next_load_sla_hours": 24,
             "transit_daily_benchmark_km": 400,
             "transit_buffer_hours": 0,
+            "timezone": "Asia/Kolkata",
+        },
+    ),
+    (
+        "TRANSIT_RULES",
+        "transit_defaults",
+        {
+            "transit_daily_benchmark_km": 400,
+            "transit_buffer_hours": 0,
+            "gps_discrepancy_km_threshold": 10.0,
             "timezone": "Asia/Kolkata",
         },
     ),
@@ -327,6 +339,7 @@ def update_config_version(
     actor_user_id: str,
     actor_role: str,
     approved_by: str | None = None,
+    audit_action: str = "CONFIG_UPDATE",
 ) -> SystemConfigVersion:
     eff_from = _ensure_tz(effective_from or datetime.now(timezone.utc))
     eff_to = _ensure_tz(effective_to) if effective_to else None
@@ -345,17 +358,17 @@ def update_config_version(
 
     prev_latest = existing_rows[0] if existing_rows else None
     max_ver = prev_latest.version_no if prev_latest else 0
-    previous_val = dict(prev_latest.config_value_json) if prev_latest else None
+    active_prev = next((r for r in existing_rows if r.status == "ACTIVE"), prev_latest)
+    previous_val = deepcopy(active_prev.config_value_json) if active_prev else None
 
     for old in existing_rows:
         if old.status == "ACTIVE":
             old_from = _ensure_tz(old.effective_from)
             old_to = _ensure_tz(old.effective_to) if old.effective_to else None
-            if old_to is None or old_to >= eff_from:
-                if old_from < eff_from:
-                    old.effective_to = eff_from
-                old.status = "SUPERSEDED"
-                old.last_modified_by = actor_user_id
+            if old_from < eff_from and (old_to is None or old_to >= eff_from):
+                old.effective_to = eff_from
+            old.status = "SUPERSEDED"
+            old.last_modified_by = actor_user_id
 
     rec = SystemConfigVersion(
         tenant_id=tenant_id,
@@ -364,9 +377,9 @@ def update_config_version(
         version_no=max_ver + 1,
         effective_from=eff_from,
         effective_to=eff_to,
-        config_value_json=new_value,
+        config_value_json=deepcopy(new_value),
         previous_value_json=previous_val,
-        change_reason=change_reason or "Admin configuration update",
+        change_reason=(change_reason or "").strip() or "Admin configuration update",
         status="ACTIVE",
         created_by=actor_user_id,
         approved_by=approved_by or actor_user_id,
@@ -381,11 +394,11 @@ def update_config_version(
             tenant_id=tenant_id,
             actor_user_id=actor_user_id,
             actor_role=actor_role,
-            action="CONFIG_UPDATE",
+            action=audit_action,
             entity_type="SYSTEM_CONFIG",
             entity_id=rec.id,
             old_values=previous_val,
-            new_values=new_value,
+            new_values=deepcopy(new_value),
             reason=rec.change_reason,
             approved_by=rec.approved_by,
         )
@@ -394,12 +407,59 @@ def update_config_version(
     return rec
 
 
-def list_all_active_configs(db: Session, *, tenant_id: str) -> list[dict[str, Any]]:
-    rows = db.scalars(
-        select(SystemConfigVersion)
-        .where(SystemConfigVersion.tenant_id == tenant_id, SystemConfigVersion.status == "ACTIVE")
-        .order_by(SystemConfigVersion.config_group.asc(), SystemConfigVersion.config_key.asc())
+def restore_config_version(
+    db: Session,
+    *,
+    tenant_id: str,
+    version_id: str,
+    effective_from: datetime | None,
+    change_reason: str | None,
+    actor_user_id: str,
+    actor_role: str,
+) -> SystemConfigVersion:
+    """Create a new ACTIVE version from a historical snapshot without overwriting history."""
+    source = db.get(SystemConfigVersion, version_id)
+    if not source or source.tenant_id != tenant_id:
+        raise LookupError("Configuration version not found")
+
+    reason = (change_reason or "").strip() or f"Restored from v{source.version_no}"
+    return update_config_version(
+        db,
+        tenant_id=tenant_id,
+        config_group=source.config_group,
+        config_key=source.config_key,
+        new_value=deepcopy(source.config_value_json),
+        effective_from=effective_from or datetime.now(timezone.utc),
+        effective_to=None,
+        change_reason=reason,
+        actor_user_id=actor_user_id,
+        actor_role=actor_role,
+        approved_by=actor_user_id,
+        audit_action="CONFIG_RESTORE",
+    )
+
+
+def _resolve_actor_labels(db: Session, rows: list[SystemConfigVersion]) -> dict[str, tuple[str, str]]:
+    user_ids = list({r.created_by for r in rows if r.created_by})
+    if not user_ids:
+        return {}
+    user_rows = db.execute(
+        select(User.id, User.email, Employee.full_name)
+        .outerjoin(Employee, Employee.user_id == User.id)
+        .where(User.id.in_(user_ids))
     ).all()
+    return {uid: (full_name or email, email) for uid, email, full_name in user_rows}
+
+
+def list_all_active_configs(db: Session, *, tenant_id: str) -> list[dict[str, Any]]:
+    rows = list(
+        db.scalars(
+            select(SystemConfigVersion)
+            .where(SystemConfigVersion.tenant_id == tenant_id, SystemConfigVersion.status == "ACTIVE")
+            .order_by(SystemConfigVersion.config_group.asc(), SystemConfigVersion.config_key.asc())
+        ).all()
+    )
+    actors = _resolve_actor_labels(db, rows)
     return [
         {
             "id": r.id,
@@ -413,7 +473,10 @@ def list_all_active_configs(db: Session, *, tenant_id: str) -> list[dict[str, An
             "change_reason": r.change_reason,
             "status": r.status,
             "created_by": r.created_by,
+            "created_by_name": actors[r.created_by][0] if r.created_by and r.created_by in actors else None,
+            "created_by_email": actors[r.created_by][1] if r.created_by and r.created_by in actors else None,
             "approved_by": r.approved_by,
+            "created_at": r.created_at.isoformat(),
             "updated_at": r.updated_at.isoformat(),
         }
         for r in rows
@@ -432,7 +495,10 @@ def get_config_history(
         stmt = stmt.where(SystemConfigVersion.config_group == config_group)
     if config_key:
         stmt = stmt.where(SystemConfigVersion.config_key == config_key)
-    rows = db.scalars(stmt.order_by(SystemConfigVersion.created_at.desc(), SystemConfigVersion.version_no.desc())).all()
+    rows = list(
+        db.scalars(stmt.order_by(SystemConfigVersion.created_at.desc(), SystemConfigVersion.version_no.desc())).all()
+    )
+    actors = _resolve_actor_labels(db, rows)
     return [
         {
             "id": r.id,
@@ -446,8 +512,11 @@ def get_config_history(
             "change_reason": r.change_reason,
             "status": r.status,
             "created_by": r.created_by,
+            "created_by_name": actors[r.created_by][0] if r.created_by and r.created_by in actors else None,
+            "created_by_email": actors[r.created_by][1] if r.created_by and r.created_by in actors else None,
             "approved_by": r.approved_by,
             "created_at": r.created_at.isoformat(),
+            "updated_at": r.updated_at.isoformat(),
         }
         for r in rows
     ]

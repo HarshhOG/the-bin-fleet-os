@@ -8,8 +8,12 @@ from typing import Callable
 from fastapi import Depends, HTTPException, Header, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.db.session import get_db
+from app.models.tenant import User
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -43,6 +47,7 @@ def create_access_token(
     email: str,
     roles: list[str],
     permissions: list[str],
+    token_version: int = 1,
 ) -> str:
     now = datetime.now(timezone.utc)
     payload = {
@@ -54,6 +59,7 @@ def create_access_token(
         "email": email,
         "roles": roles,
         "permissions": permissions,
+        "tv": token_version,
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)).timestamp()),
     }
@@ -92,6 +98,7 @@ class CurrentUser:
 def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     x_tenant_id: str | None = Header(default=None, alias="X-Tenant-ID"),
+    db: Session = Depends(get_db),
 ) -> CurrentUser:
     if credentials is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
@@ -108,8 +115,25 @@ def get_current_user(
     if x_tenant_id and token_tenant_id != x_tenant_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Tenant mismatch")
 
+    user_id = str(payload.get("sub") or "")
+    row = db.execute(
+        select(User.status, User.deleted_at, User.token_version).where(
+            User.id == user_id,
+            User.tenant_id == str(token_tenant_id),
+        )
+    ).first()
+    if not row:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Account no longer active")
+    user_status, deleted_at, db_token_version = row
+    if deleted_at is not None or user_status != "ACTIVE":
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Account deactivated or suspended")
+    token_tv = payload.get("tv")
+    effective_tv = int(token_tv) if token_tv is not None else 1
+    if effective_tv != db_token_version:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session revoked; please sign in again")
+
     return CurrentUser(
-        user_id=str(payload["sub"]),
+        user_id=user_id,
         tenant_id=str(token_tenant_id),
         employee_id=payload.get("employee_id"),
         team_id=payload.get("team_id"),

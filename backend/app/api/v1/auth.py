@@ -11,7 +11,7 @@ from app.core.security import (
     verify_password,
 )
 from app.db.session import get_db
-from app.models.finance import ExpenseCategory, PaymentMode
+from app.models.finance import ExpenseCategory, LiabilityParty, PaymentMode
 from app.models.fleet import Customer, Driver
 from app.models.ops import AuditLog
 from app.models.tenant import Employee, Permission, Role, RolePermission, Team, Tenant, User, UserRole, Warehouse
@@ -54,7 +54,7 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)) -> dict:
     user, emp, tenant = row
     if not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password")
-    if user.status != "ACTIVE":
+    if user.deleted_at is not None or user.status != "ACTIVE":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"Account is {user.status}")
 
     rp_rows = db.execute(
@@ -77,6 +77,7 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)) -> dict:
         email=user.email,
         roles=role_codes,
         permissions=perm_codes,
+        token_version=user.token_version,
     )
     return {
         "access_token": token,
@@ -127,7 +128,14 @@ def get_masters_bootstrap(
     customers = db.scalars(select(Customer).where(Customer.tenant_id == user.tenant_id)).all()
     drivers = db.scalars(select(Driver).where(Driver.tenant_id == user.tenant_id, Driver.is_active.is_(True))).all()
     categories = db.scalars(
-        select(ExpenseCategory).where(ExpenseCategory.tenant_id == user.tenant_id, ExpenseCategory.is_active.is_(True))
+        select(ExpenseCategory)
+        .where(ExpenseCategory.tenant_id == user.tenant_id, ExpenseCategory.is_active.is_(True))
+        .order_by(ExpenseCategory.category_name.asc())
+    ).all()
+    liability_parties = db.scalars(
+        select(LiabilityParty)
+        .where(LiabilityParty.tenant_id == user.tenant_id, LiabilityParty.is_active.is_(True))
+        .order_by(LiabilityParty.party_name.asc())
     ).all()
     payment_modes = db.scalars(select(PaymentMode).where(PaymentMode.tenant_id == user.tenant_id)).all()
 
@@ -138,6 +146,15 @@ def get_masters_bootstrap(
     parties_cfg, _ = configs[("COLLECTION_PARTIES", "collection_and_payment_parties")]
     veh_types_cfg, _ = configs[("VEHICLE_TYPES", "vehicle_types")]
     sla_cfg, _ = configs[("SLA_RULES", "sla_defaults")]
+
+    responsible_opts = (
+        [
+            {"code": lp.party_code, "label": lp.party_name, "party_type": lp.party_type, "active": lp.is_active}
+            for lp in liability_parties
+        ]
+        if liability_parties
+        else [i for i in parties_cfg.get("responsible_parties", []) if i.get("active", True)]
+    )
 
     return {
         "warehouses": [{"id": w.id, "code": w.warehouse_code, "name": w.name, "city": w.city} for w in warehouses],
@@ -169,6 +186,17 @@ def get_masters_bootstrap(
             }
             for c in categories
         ],
+        "liability_parties": [
+            {
+                "id": lp.id,
+                "code": lp.party_code,
+                "name": lp.party_name,
+                "party_type": lp.party_type,
+                "description": lp.description,
+                "is_system": lp.is_system,
+            }
+            for lp in liability_parties
+        ],
         "payment_modes": [
             {"id": m.id, "code": m.mode_code, "name": m.mode_name, "requires_utr": m.requires_utr}
             for m in payment_modes
@@ -179,7 +207,7 @@ def get_masters_bootstrap(
             "payment_terms": [i for i in pay_terms_cfg.get("items", []) if i.get("active", True)],
             "collection_owners": [i for i in parties_cfg.get("collection_owners", []) if i.get("active", True)],
             "paid_by_parties": [i for i in parties_cfg.get("paid_by_parties", []) if i.get("active", True)],
-            "responsible_parties": [i for i in parties_cfg.get("responsible_parties", []) if i.get("active", True)],
+            "responsible_parties": responsible_opts,
             "vehicle_types": [i for i in veh_types_cfg.get("items", []) if i.get("active", True)],
             "sla_defaults": sla_cfg,
         },

@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { CheckCircle2, ShieldCheck } from "lucide-react";
 import { apiFetch, formatINR } from "@/lib/api";
+import { BootstrapLiabilityShape, resolveEffectiveLiabilityOptions } from "@/lib/adminHelpers";
 
 interface QueueTrip {
   trip_id: string;
@@ -27,6 +28,8 @@ interface ChecklistPayload {
   expenses: Array<{
     id: string;
     expense_code: string;
+    category_id: string;
+    category_name: string;
     description: string;
     amount: number;
     paid_by_type: string;
@@ -36,16 +39,36 @@ interface ChecklistPayload {
   }>;
 }
 
+interface Bootstrap extends BootstrapLiabilityShape {
+  expense_categories: Array<{ id: string; code: string; name: string }>;
+  configurable_options: {
+    paid_by_parties: Array<{ code: string; label: string }>;
+    responsible_parties: Array<{ code: string; label: string }>;
+  };
+}
+
+interface ExpenseVerifyOverrides {
+  category_id: string;
+  responsible_party: string;
+  paid_by_type: string;
+}
+
 export default function CentralOpsPage() {
   const [queue, setQueue] = useState<QueueTrip[]>([]);
+  const [masters, setMasters] = useState<Bootstrap | null>(null);
   const [selectedTripId, setSelectedTripId] = useState<string>("");
   const [checklist, setChecklist] = useState<ChecklistPayload | null>(null);
+  const [overrides, setOverrides] = useState<Record<string, ExpenseVerifyOverrides>>({});
   const [msg, setMsg] = useState("");
   const [err, setErr] = useState("");
 
   async function loadQueue() {
-    const q = await apiFetch<QueueTrip[]>("/central-ops/queue");
+    const [q, ms] = await Promise.all([
+      apiFetch<QueueTrip[]>("/central-ops/queue"),
+      apiFetch<Bootstrap>("/masters/bootstrap"),
+    ]);
     setQueue(q);
+    setMasters(ms);
     if (q.length && !selectedTripId) {
       setSelectedTripId(q[0].trip_id);
     }
@@ -55,6 +78,15 @@ export default function CentralOpsPage() {
     if (!tripId) return;
     const cl = await apiFetch<ChecklistPayload>(`/central-ops/trips/${tripId}/checklist`);
     setChecklist(cl);
+    const nextOverrides: Record<string, ExpenseVerifyOverrides> = {};
+    for (const ex of cl.expenses) {
+      nextOverrides[ex.id] = {
+        category_id: ex.category_id,
+        responsible_party: ex.responsible_party,
+        paid_by_type: ex.paid_by_type,
+      };
+    }
+    setOverrides(nextOverrides);
   }
 
   useEffect(() => {
@@ -66,6 +98,8 @@ export default function CentralOpsPage() {
       loadChecklist(selectedTripId).catch((e) => setErr(e.message));
     }
   }, [selectedTripId]);
+
+  const liabilityOptions = resolveEffectiveLiabilityOptions(masters);
 
   async function toggleCheck(checkCode: string, status: string) {
     setErr("");
@@ -84,10 +118,16 @@ export default function CentralOpsPage() {
   async function verifyExpense(expenseId: string, decision: string) {
     setErr("");
     setMsg("");
+    const ov = overrides[expenseId];
     try {
       const res = await apiFetch<{ obligation_code: string | null }>(`/central-ops/expenses/${expenseId}/verify`, {
         method: "POST",
-        body: JSON.stringify({ decision }),
+        body: JSON.stringify({
+          decision,
+          category_id: ov?.category_id || undefined,
+          responsible_party: ov?.responsible_party || undefined,
+          paid_by_type: ov?.paid_by_type || undefined,
+        }),
       });
       setMsg(
         decision === "APPROVED"
@@ -123,14 +163,15 @@ export default function CentralOpsPage() {
           <ShieldCheck className="w-6 h-6 text-emerald-600" />
           Central Ops Control Room
         </h1>
-        <p className="text-sm text-slate-500">11-point trip audit & line-by-line expense approval before Accounts queues</p>
+        <p className="text-sm text-slate-500">
+          11-point trip audit & independent Category, Liability Party, and Actual Payer expense approval before Accounts queues
+        </p>
       </div>
 
       {msg && <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 px-4 py-2.5 rounded-lg text-sm">{msg}</div>}
       {err && <div className="bg-rose-50 border border-rose-200 text-rose-700 px-4 py-2.5 rounded-lg text-sm">{err}</div>}
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        {/* Queue list */}
         <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-2">
           <h2 className="font-semibold text-slate-900 text-sm mb-2">Verification Queue ({queue.length})</h2>
           {queue.length === 0 ? (
@@ -155,7 +196,6 @@ export default function CentralOpsPage() {
           )}
         </div>
 
-        {/* Checklist & Line-item Expense Review */}
         {checklist && (
           <div className="lg:col-span-2 space-y-6">
             <div className="bg-white border border-slate-200 rounded-xl p-5">
@@ -202,45 +242,99 @@ export default function CentralOpsPage() {
             </div>
 
             <div className="bg-white border border-slate-200 rounded-xl p-5">
-              <h2 className="font-semibold text-slate-900 mb-3">Line-Item Expense Verification</h2>
-              <div className="space-y-2.5">
-                {checklist.expenses.map((ex) => (
-                  <div key={ex.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3 rounded-lg border border-slate-200">
-                    <div>
-                      <div className="font-semibold text-sm text-slate-900">
-                        {ex.expense_code} · {formatINR(ex.amount)} — {ex.description}
+              <h2 className="font-semibold text-slate-900 mb-3">Line-Item Expense Verification & Reconciliation</h2>
+              <div className="space-y-3">
+                {checklist.expenses.map((ex) => {
+                  const ov = overrides[ex.id] || {
+                    category_id: ex.category_id,
+                    responsible_party: ex.responsible_party,
+                    paid_by_type: ex.paid_by_type,
+                  };
+                  return (
+                    <div key={ex.id} className="p-3.5 rounded-lg border border-slate-200 space-y-2.5">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div>
+                          <div className="font-semibold text-sm text-slate-900">
+                            {ex.expense_code} · {formatINR(ex.amount)} — {ex.description}
+                          </div>
+                          <div className="text-xs text-slate-500">
+                            Category: <strong>{ex.category_name || "—"}</strong> · Paid by <strong>{ex.paid_by_type}</strong> to {ex.paid_to} · Liability: <strong>{ex.responsible_party}</strong>
+                          </div>
+                        </div>
+                        <span className="text-xs font-semibold">{ex.verification_status}</span>
                       </div>
-                      <div className="text-xs text-slate-500">
-                        Paid by <strong>{ex.paid_by_type}</strong> to {ex.paid_to} · Liability: <strong>{ex.responsible_party}</strong>
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-xs font-semibold mr-2">{ex.verification_status}</span>
+
                       {ex.verification_status !== "APPROVED" && (
-                        <>
-                          <button
-                            onClick={() => verifyExpense(ex.id, "APPROVED")}
-                            className="px-2.5 py-1 rounded bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700"
-                          >
-                            Approve
-                          </button>
-                          <button
-                            onClick={() => verifyExpense(ex.id, "CORRECTION_REQUIRED")}
-                            className="px-2.5 py-1 rounded bg-amber-100 text-amber-800 text-xs font-semibold"
-                          >
-                            Return
-                          </button>
-                          <button
-                            onClick={() => verifyExpense(ex.id, "REJECTED")}
-                            className="px-2.5 py-1 rounded bg-rose-100 text-rose-800 text-xs font-semibold"
-                          >
-                            Reject
-                          </button>
-                        </>
+                        <div className="flex flex-wrap items-end justify-between gap-2 pt-2 border-t border-slate-100">
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 flex-1 min-w-[260px]">
+                            <div>
+                              <label className="block text-[10px] font-semibold text-slate-500 uppercase">Category</label>
+                              <select
+                                value={ov.category_id}
+                                onChange={(e) =>
+                                  setOverrides((p) => ({ ...p, [ex.id]: { ...ov, category_id: e.target.value } }))
+                                }
+                                className="mt-0.5 w-full rounded border border-slate-300 px-2 py-1 text-xs"
+                              >
+                                {masters?.expense_categories.map((c) => (
+                                  <option key={c.id} value={c.id}>{c.name}</option>
+                                ))}
+                              </select>
+                            </div>
+                            <div>
+                              <label className="block text-[10px] font-semibold text-slate-500 uppercase">Liability Party</label>
+                              <select
+                                value={ov.responsible_party}
+                                onChange={(e) =>
+                                  setOverrides((p) => ({ ...p, [ex.id]: { ...ov, responsible_party: e.target.value } }))
+                                }
+                                className="mt-0.5 w-full rounded border border-slate-300 px-2 py-1 text-xs"
+                              >
+                                {liabilityOptions.map((lp) => (
+                                  <option key={lp.code} value={lp.code}>{lp.label}</option>
+                                ))}
+                              </select>
+                            </div>
+                            <div>
+                              <label className="block text-[10px] font-semibold text-slate-500 uppercase">Actual Payer</label>
+                              <select
+                                value={ov.paid_by_type}
+                                onChange={(e) =>
+                                  setOverrides((p) => ({ ...p, [ex.id]: { ...ov, paid_by_type: e.target.value } }))
+                                }
+                                className="mt-0.5 w-full rounded border border-slate-300 px-2 py-1 text-xs"
+                              >
+                                {(masters?.configurable_options.paid_by_parties || []).map((pb) => (
+                                  <option key={pb.code} value={pb.code}>{pb.label}</option>
+                                ))}
+                              </select>
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              onClick={() => verifyExpense(ex.id, "APPROVED")}
+                              className="px-2.5 py-1.5 rounded bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700"
+                            >
+                              Approve
+                            </button>
+                            <button
+                              onClick={() => verifyExpense(ex.id, "CORRECTION_REQUIRED")}
+                              className="px-2.5 py-1.5 rounded bg-amber-100 text-amber-800 text-xs font-semibold"
+                            >
+                              Return
+                            </button>
+                            <button
+                              onClick={() => verifyExpense(ex.id, "REJECTED")}
+                              className="px-2.5 py-1.5 rounded bg-rose-100 text-rose-800 text-xs font-semibold"
+                            >
+                              Reject
+                            </button>
+                          </div>
+                        </div>
                       )}
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           </div>

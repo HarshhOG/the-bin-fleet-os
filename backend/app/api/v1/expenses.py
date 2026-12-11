@@ -9,6 +9,7 @@ from app.core.security import CurrentUser, require_permission
 from app.db.session import get_db
 from app.models.finance import (
     ExpenseCategory,
+    LiabilityParty,
     TripExpense,
     TripExpenseRevision,
     TripReconciliation,
@@ -19,6 +20,28 @@ from app.services.calculation_engine import q2
 from app.services.workflow_engine import compute_expense_duplicate_hash, next_code, record_audit_log
 
 router = APIRouter(tags=["Expenses & Reconciliation"])
+
+LEGACY_RESPONSIBLE_ALIASES = frozenset({"VENDOR", "COMPANY", "NINJACART", "CUSTOMER", "EMPLOYEE", "DRIVER", "OTHER"})
+
+
+def _validate_liability_party(db: Session, tenant_id: str, code: str) -> str:
+    cleaned = (code or "").strip().upper()
+    if not cleaned:
+        raise HTTPException(status_code=422, detail="Financially responsible / liability party is required")
+    has_table = db.scalar(select(LiabilityParty.id).where(LiabilityParty.tenant_id == tenant_id).limit(1))
+    if has_table:
+        lp = db.scalar(
+            select(LiabilityParty).where(
+                LiabilityParty.tenant_id == tenant_id,
+                LiabilityParty.party_code == cleaned,
+                LiabilityParty.is_active.is_(True),
+            )
+        )
+        if not lp and cleaned != "NINJACART":
+            raise HTTPException(status_code=422, detail=f"Invalid or inactive liability party: {cleaned}")
+    elif cleaned not in LEGACY_RESPONSIBLE_ALIASES:
+        raise HTTPException(status_code=422, detail=f"Invalid liability party: {cleaned}")
+    return cleaned
 
 
 class ExpenseCreate(BaseModel):
@@ -52,10 +75,18 @@ class ExpenseCreate(BaseModel):
 class ExpenseRevisionCreate(BaseModel):
     revision_type: str = "ACTUAL"  # ACTUAL, CORRECTION
     amount: Decimal = Field(gt=0)
+    category_id: str | None = None
     paid_by_type: str | None = None
     responsible_party: str | None = None
     receipt_url: str | None = None
     notes: str | None = None
+
+
+class ReconciliationExpenseOverride(BaseModel):
+    expense_id: str
+    category_id: str | None = None
+    responsible_party: str | None = None
+    paid_by_type: str | None = None
 
 
 class TripReconciliationCreate(BaseModel):
@@ -68,6 +99,7 @@ class TripReconciliationCreate(BaseModel):
     final_odometer_km: Decimal | None = Field(default=None, ge=0)
     actual_distance_km: Decimal | None = Field(default=None, ge=0)
     notes: str | None = None
+    expense_overrides: list[ReconciliationExpenseOverride] = []
 
 
 def _derive_classification(paid_by_type: str) -> str:
@@ -99,26 +131,37 @@ def list_expenses(
         stmt = stmt.where(TripExpense.team_id == team_id)
 
     rows = db.scalars(stmt.order_by(TripExpense.expense_date.desc(), TripExpense.created_at.desc())).all()
+    if not rows:
+        return []
     cats = {c.id: c.category_name for c in db.scalars(select(ExpenseCategory).where(ExpenseCategory.tenant_id == user.tenant_id)).all()}
-    trips = {t.id: t.trip_code for t in db.scalars(select(Trip).where(Trip.tenant_id == user.tenant_id)).all()}
-    trucks = {tr.id: tr.vehicle_number for tr in db.scalars(select(Truck).where(Truck.tenant_id == user.tenant_id)).all()}
+    trip_ids = list({e.trip_id for e in rows if e.trip_id})
+    truck_ids = list({e.truck_id for e in rows if e.truck_id})
+    trips = (
+        {t.id: t.trip_code for t in db.scalars(select(Trip).where(Trip.tenant_id == user.tenant_id, Trip.id.in_(trip_ids))).all()}
+        if trip_ids else {}
+    )
+    trucks = (
+        {tr.id: tr.vehicle_number for tr in db.scalars(select(Truck).where(Truck.tenant_id == user.tenant_id, Truck.id.in_(truck_ids))).all()}
+        if truck_ids else {}
+    )
     revs_by_exp: dict[str, list[dict]] = {}
-    if rows:
-        revs = db.scalars(
-            select(TripExpenseRevision)
-            .where(TripExpenseRevision.trip_expense_id.in_([e.id for e in rows]))
-            .order_by(TripExpenseRevision.revision_no.asc())
-        ).all()
-        for r in revs:
-            revs_by_exp.setdefault(r.trip_expense_id, []).append(
-                {
-                    "revision_no": r.revision_no,
-                    "revision_type": r.revision_type,
-                    "amount": float(r.amount),
-                    "notes": r.notes,
-                    "created_at": r.created_at.isoformat(),
-                }
-            )
+    revs = db.scalars(
+        select(TripExpenseRevision)
+        .where(TripExpenseRevision.trip_expense_id.in_([e.id for e in rows]))
+        .order_by(TripExpenseRevision.revision_no.asc())
+    ).all()
+    for r in revs:
+        revs_by_exp.setdefault(r.trip_expense_id, []).append(
+            {
+                "revision_no": r.revision_no,
+                "revision_type": r.revision_type,
+                "amount": float(r.amount),
+                "paid_by_type": r.paid_by_type,
+                "responsible_party": r.responsible_party,
+                "notes": r.notes,
+                "created_at": r.created_at.isoformat(),
+            }
+        )
 
     return [
         {
@@ -168,6 +211,11 @@ def create_expense(
             detail="Golden Rule violation: Expense must link to trip_id, truck_id, or non_trip_auth_ref",
         )
 
+    responsible_party = _validate_liability_party(db, user.tenant_id, payload.responsible_party)
+    paid_by_type = (payload.paid_by_type or "").strip().upper()
+    if not paid_by_type:
+        raise HTTPException(status_code=422, detail="Actual payer (paid_by_type) is required")
+
     truck_id = payload.truck_id
     vendor_id = payload.vendor_id
     team_id = payload.team_id or user.team_id
@@ -207,8 +255,8 @@ def create_expense(
 
     beneficiary_type = payload.reimbursement_beneficiary_type
     beneficiary_id = payload.reimbursement_beneficiary_id
-    if payload.paid_by_type in ("DRIVER", "EMPLOYEE") and payload.responsible_party != payload.paid_by_type:
-        beneficiary_type = beneficiary_type or payload.paid_by_type
+    if paid_by_type in ("DRIVER", "EMPLOYEE") and responsible_party != paid_by_type:
+        beneficiary_type = beneficiary_type or paid_by_type
         beneficiary_id = beneficiary_id or payload.paid_by_id or user.employee_id
 
     exp = TripExpense(
@@ -228,16 +276,16 @@ def create_expense(
         expense_date=payload.expense_date,
         incurred_by_type=payload.incurred_by_type,
         incurred_by_id=payload.incurred_by_id,
-        paid_by_type=payload.paid_by_type,
+        paid_by_type=paid_by_type,
         paid_by_id=payload.paid_by_id,
         paid_to=payload.paid_to,
         payment_mode_id=payload.payment_mode_id,
         transaction_ref=payload.transaction_ref,
-        responsible_party=payload.responsible_party,
+        responsible_party=responsible_party,
         payable_or_receivable=payload.payable_or_receivable,
         reimbursement_beneficiary_type=beneficiary_type,
         reimbursement_beneficiary_id=beneficiary_id,
-        classification_type=_derive_classification(payload.paid_by_type),
+        classification_type=_derive_classification(paid_by_type),
         receipt_url=payload.receipt_url,
         duplicate_hash=dup_hash,
         submitted_by=user.user_id,
@@ -255,8 +303,8 @@ def create_expense(
             revision_no=1,
             revision_type="ESTIMATED" if payload.is_estimated else "ACTUAL",
             amount=q2(payload.amount),
-            paid_by_type=payload.paid_by_type,
-            responsible_party=payload.responsible_party,
+            paid_by_type=paid_by_type,
+            responsible_party=responsible_party,
             notes=payload.notes,
             created_by=user.user_id,
         )
@@ -272,6 +320,7 @@ def create_expense(
         entity_id=exp.id,
         new_values={
             "expense_code": exp.expense_code,
+            "category_id": exp.category_id,
             "amount": str(exp.amount),
             "is_estimated": exp.is_estimated,
             "paid_by": exp.paid_by_type,
@@ -282,6 +331,9 @@ def create_expense(
     return {
         "id": exp.id,
         "expense_code": exp.expense_code,
+        "category_id": exp.category_id,
+        "responsible_party": exp.responsible_party,
+        "paid_by_type": exp.paid_by_type,
         "is_estimated": exp.is_estimated,
         "verification_status": exp.verification_status,
         "reimbursement_beneficiary_type": exp.reimbursement_beneficiary_type,
@@ -300,6 +352,26 @@ def add_expense_revision(
     if not exp or exp.tenant_id != user.tenant_id:
         raise HTTPException(status_code=404, detail="Expense not found")
 
+    old_values = {
+        "category_id": exp.category_id,
+        "paid_by_type": exp.paid_by_type,
+        "responsible_party": exp.responsible_party,
+    }
+
+    next_category_id = exp.category_id
+    if payload.category_id is not None:
+        cat = db.get(ExpenseCategory, payload.category_id)
+        if not cat or cat.tenant_id != user.tenant_id or not cat.is_active:
+            raise HTTPException(status_code=404, detail="Active expense category not found")
+        next_category_id = cat.id
+
+    next_paid_by = (payload.paid_by_type or exp.paid_by_type).strip().upper()
+    next_liable = (
+        _validate_liability_party(db, user.tenant_id, payload.responsible_party)
+        if payload.responsible_party is not None
+        else exp.responsible_party
+    )
+
     revs = db.scalars(
         select(TripExpenseRevision)
         .where(TripExpenseRevision.trip_expense_id == exp.id)
@@ -313,15 +385,40 @@ def add_expense_revision(
         revision_no=next_rev_no,
         revision_type=payload.revision_type,
         amount=q2(payload.amount),
-        paid_by_type=payload.paid_by_type or exp.paid_by_type,
-        responsible_party=payload.responsible_party or exp.responsible_party,
+        paid_by_type=next_paid_by,
+        responsible_party=next_liable,
         notes=payload.notes,
         created_by=user.user_id,
     )
     db.add(rev)
+
+    if exp.verification_status != "APPROVED":
+        exp.category_id = next_category_id
+        exp.paid_by_type = next_paid_by
+        exp.responsible_party = next_liable
+        exp.classification_type = _derive_classification(next_paid_by)
     if payload.receipt_url:
         exp.receipt_url = payload.receipt_url
     exp.last_modified_by = user.user_id
+
+    record_audit_log(
+        db,
+        tenant_id=user.tenant_id,
+        actor_user_id=user.user_id,
+        actor_role=",".join(user.roles),
+        action="REVISE",
+        entity_type="TRIP_EXPENSE",
+        entity_id=exp.id,
+        old_values=old_values,
+        new_values={
+            "revision_no": rev.revision_no,
+            "category_id": next_category_id,
+            "paid_by_type": next_paid_by,
+            "responsible_party": next_liable,
+            "revised_amount": str(rev.amount),
+        },
+        reason=payload.notes,
+    )
     db.commit()
     return {
         "expense_id": exp.id,
@@ -329,6 +426,9 @@ def add_expense_revision(
         "revision_no": rev.revision_no,
         "revision_type": rev.revision_type,
         "revised_amount": float(rev.amount),
+        "category_id": exp.category_id,
+        "paid_by_type": rev.paid_by_type,
+        "responsible_party": rev.responsible_party,
     }
 
 
@@ -371,6 +471,27 @@ def generate_trip_reconciliation(
             TripExpense.verification_status != "REJECTED",
         )
     ).all()
+    exp_by_id = {e.id: e for e in exps}
+
+    for ov in payload.expense_overrides:
+        exp = exp_by_id.get(ov.expense_id)
+        if not exp:
+            raise HTTPException(status_code=404, detail=f"Expense {ov.expense_id} not found on trip")
+        if exp.verification_status == "APPROVED":
+            continue
+        if ov.category_id is not None:
+            cat = db.get(ExpenseCategory, ov.category_id)
+            if not cat or cat.tenant_id != user.tenant_id or not cat.is_active:
+                raise HTTPException(status_code=404, detail="Active expense category not found")
+            exp.category_id = cat.id
+        if ov.responsible_party is not None:
+            exp.responsible_party = _validate_liability_party(db, user.tenant_id, ov.responsible_party)
+        if ov.paid_by_type is not None and ov.paid_by_type.strip():
+            exp.paid_by_type = ov.paid_by_type.strip().upper()
+            exp.classification_type = _derive_classification(exp.paid_by_type)
+        exp.last_modified_by = user.user_id
+
+    cats = {c.id: c.category_name for c in db.scalars(select(ExpenseCategory).where(ExpenseCategory.tenant_id == user.tenant_id)).all()}
 
     est_total = Decimal("0.00")
     act_total = Decimal("0.00")
@@ -390,18 +511,21 @@ def generate_trip_reconciliation(
             est_amt = Decimal(revs[0].amount)
 
         actual_revs = [r for r in revs if r.revision_type in ("ACTUAL", "CORRECTION")]
-        if actual_revs:
+        if e.verification_status == "APPROVED":
+            act_amt = Decimal(
+                e.approved_amount
+                if e.approved_amount is not None
+                else (actual_revs[-1].amount if actual_revs else e.amount)
+            )
+        elif actual_revs:
             act_amt = Decimal(actual_revs[-1].amount)
-            paid_by = actual_revs[-1].paid_by_type
-            liable = actual_revs[-1].responsible_party
         elif not e.is_estimated:
             act_amt = Decimal(e.approved_amount if e.approved_amount is not None else e.amount)
-            paid_by = e.paid_by_type
-            liable = e.responsible_party
         else:
             act_amt = Decimal("0.00")
-            paid_by = e.paid_by_type
-            liable = e.responsible_party
+
+        paid_by = e.paid_by_type
+        liable = e.responsible_party
 
         est_total += est_amt
         act_total += act_amt
@@ -418,6 +542,8 @@ def generate_trip_reconciliation(
             {
                 "expense_id": e.id,
                 "expense_code": e.expense_code,
+                "category_id": e.category_id,
+                "category_name": cats.get(e.category_id, ""),
                 "description": e.description,
                 "estimated": float(q2(est_amt)),
                 "actual": float(q2(act_amt)),

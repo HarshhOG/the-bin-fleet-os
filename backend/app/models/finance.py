@@ -14,11 +14,28 @@ class ExpenseCategory(Base, UUIDPrimaryKeyMixin):
     category_code: Mapped[str] = mapped_column(String(32), nullable=False)
     category_name: Mapped[str] = mapped_column(String(80), nullable=False)
     parent_category_id: Mapped[str | None] = mapped_column(ForeignKey("expense_categories.id"))
-    default_liability: Mapped[str] = mapped_column(String(24), default="COMPANY", nullable=False)
+    default_liability: Mapped[str | None] = mapped_column(String(24), default=None, nullable=True)
     requires_receipt: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     receipt_threshold_amt: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0.00"), nullable=False)
     accounting_code: Mapped[str | None] = mapped_column(String(32))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+
+class LiabilityParty(Base, UUIDPrimaryKeyMixin, TimestampMixin):
+    """Independent master of financially responsible parties for expenses & settlements."""
+
+    __tablename__ = "liability_parties"
+    __table_args__ = (UniqueConstraint("tenant_id", "party_code"),)
+
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), nullable=False)
+    party_code: Mapped[str] = mapped_column(String(32), nullable=False)
+    party_name: Mapped[str] = mapped_column(String(80), nullable=False)
+    party_type: Mapped[str] = mapped_column(String(32), default="OTHER", nullable=False)
+    description: Mapped[str | None] = mapped_column(Text)
+    is_system: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
+    last_modified_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
 
 
 class PaymentMode(Base, UUIDPrimaryKeyMixin):
