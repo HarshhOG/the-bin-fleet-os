@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from app.api.v1.expenses import _derive_classification, _validate_liability_party
 from app.core.security import CurrentUser, require_permission
 from app.db.session import get_db
-from app.models.finance import ExpenseCategory, TripExpense
+from app.models.finance import ExpenseCategory, TripExpense, TripExpenseRevision
 from app.models.fleet import Truck, Vendor
 from app.models.ops import VerificationChecklist, VerificationItem
 from app.models.trip import Trip
@@ -190,6 +190,14 @@ def verify_expense_line(
     if not exp or exp.tenant_id != user.tenant_id:
         raise HTTPException(status_code=404, detail="Expense not found")
 
+    latest_rev = db.scalar(
+        select(TripExpenseRevision)
+        .where(TripExpenseRevision.trip_expense_id == exp.id)
+        .order_by(TripExpenseRevision.revision_no.desc())
+        .limit(1)
+    )
+    effective_submitted_amt = Decimal(latest_rev.amount) if latest_rev else Decimal(exp.amount)
+
     old_values = {
         "verification_status": exp.verification_status,
         "category_id": exp.category_id,
@@ -220,8 +228,8 @@ def verify_expense_line(
 
     obligation = None
     if payload.decision == "APPROVED":
-        amt = q2(payload.approved_amount if payload.approved_amount is not None else exp.amount)
-        if amt > Decimal(exp.amount):
+        amt = q2(payload.approved_amount if payload.approved_amount is not None else effective_submitted_amt)
+        if amt > effective_submitted_amt:
             raise HTTPException(status_code=422, detail="approved_amount cannot exceed submitted amount")
         exp.approved_amount = amt
         obligation = materialize_expense_obligations(db, expense=exp, verifier_user_id=user.user_id)
