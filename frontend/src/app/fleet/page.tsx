@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
+import { CreateVendorForm, CreatedVendorResult } from "@/components/CreateVendorForm";
 import { apiFetch, formatINR } from "@/lib/api";
 
 interface TruckRow {
@@ -91,6 +92,7 @@ interface Bootstrap {
 
 interface VendorOption {
   id: string;
+  vendor_code?: string;
   business_name: string;
 }
 
@@ -129,8 +131,9 @@ export default function FleetPage() {
   const [closeKm, setCloseKm] = useState("");
   const [reason, setReason] = useState("");
 
-  // New truck form
+  // New truck & inline vendor forms
   const [showNewTruck, setShowNewTruck] = useState(false);
+  const [showInlineVendor, setShowInlineVendor] = useState(false);
   const [vehNo, setVehNo] = useState("");
   const [vehType, setVehType] = useState("22FT");
   const [tonnage, setTonnage] = useState("9.5");
@@ -198,10 +201,23 @@ export default function FleetPage() {
     }
   }
 
+  async function handleInlineVendorCreated(created: CreatedVendorResult) {
+    setShowInlineVendor(false);
+    setErr("");
+    const refreshedVendors = await apiFetch<VendorOption[]>("/vendors");
+    setVendors(refreshedVendors);
+    setVendorId(created.id);
+    setMsg(`Vendor ${created.vendor_code} (${created.business_name}) created and selected.`);
+  }
+
   async function createTruck(e: React.FormEvent) {
     e.preventDefault();
     setErr("");
     setMsg("");
+    if (!vendorId) {
+      setErr("Please select or create a vendor before onboarding a vehicle.");
+      return;
+    }
     try {
       await apiFetch("/trucks", {
         method: "POST",
@@ -408,19 +424,57 @@ export default function FleetPage() {
             </button>
           </div>
           {showNewTruck && (
-            <form onSubmit={createTruck} className="bg-white border border-slate-200 rounded-xl p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
-              <input required placeholder="KA01XY9900" value={vehNo} onChange={(e) => setVehNo(e.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-              <select value={vehType} onChange={(e) => setVehType(e.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm">
-                {(masters?.configurable_options.vehicle_types || [{ code: "22FT", label: "22FT" }]).map((vt) => (
-                  <option key={vt.code} value={vt.code}>{vt.label}</option>
-                ))}
-              </select>
-              <input type="number" step="0.1" value={tonnage} onChange={(e) => setTonnage(e.target.value)} placeholder="Tonnage" className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-              <select value={vendorId} onChange={(e) => setVendorId(e.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm">
-                {vendors.map((v) => <option key={v.id} value={v.id}>{v.business_name}</option>)}
-              </select>
-              <button type="submit" className="px-4 py-2 rounded-lg bg-[#FF5728] text-white text-xs font-semibold">Save Vehicle</button>
-            </form>
+            <div className="space-y-3">
+              <form onSubmit={createTruck} className="bg-white border border-slate-200 rounded-xl p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600">Vehicle Number *</label>
+                  <input required placeholder="KA01XY9900" value={vehNo} onChange={(e) => setVehNo(e.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm uppercase" />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600">Vehicle Type</label>
+                  <select value={vehType} onChange={(e) => setVehType(e.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">
+                    {(masters?.configurable_options.vehicle_types || [{ code: "22FT", label: "22FT" }]).map((vt) => (
+                      <option key={vt.code} value={vt.code}>{vt.label}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600">Tonnage Capacity</label>
+                  <input type="number" step="0.1" value={tonnage} onChange={(e) => setTonnage(e.target.value)} placeholder="Tonnage" className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+                </div>
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-xs font-semibold text-slate-600">Vendor *</label>
+                    <button
+                      type="button"
+                      onClick={() => setShowInlineVendor(!showInlineVendor)}
+                      className="text-[11px] font-semibold text-[#FF5728] hover:underline"
+                    >
+                      {showInlineVendor ? "Hide Vendor Form" : "+ Create Vendor"}
+                    </button>
+                  </div>
+                  <select required value={vendorId} onChange={(e) => setVendorId(e.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">
+                    <option value="">-- Select Vendor --</option>
+                    {vendors.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.vendor_code ? `${v.vendor_code} · ${v.business_name}` : v.business_name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <button type="submit" className="px-4 py-2 rounded-lg bg-[#FF5728] text-white text-xs font-semibold">
+                  Save Vehicle
+                </button>
+              </form>
+
+              {showInlineVendor && (
+                <CreateVendorForm
+                  submitLabel="Create & Select Vendor"
+                  onSuccess={handleInlineVendorCreated}
+                  onCancel={() => setShowInlineVendor(false)}
+                />
+              )}
+            </div>
           )}
 
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -463,10 +517,10 @@ export default function FleetPage() {
                 {rentals.map((r) => (
                   <tr key={r.id}>
                     <td className="px-3 py-2.5">
-                      <div className="font-semibold text-slate-900">{r.vehicle_number}</div>
+                      <div className="font-semibold">{r.vehicle_number}</div>
                       <div className="text-slate-500">{r.attendance_date} · v{r.contract_version_no ?? 1}</div>
                     </td>
-                    <td className="px-3 py-2.5">{r.attendance_status}</td>
+                    <td className="px-3 py-2.5 font-semibold">{r.attendance_status}</td>
                     <td className="px-3 py-2.5">{formatINR(r.contractual_daily_rental)}</td>
                     <td className="px-3 py-2.5">{formatINR(r.actual_working_rental)} / {formatINR(r.idle_rental)}</td>
                     <td className="px-3 py-2.5 text-rose-700">
@@ -480,21 +534,30 @@ export default function FleetPage() {
             </table>
           </div>
 
-          <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-2">
-            <h3 className="font-semibold text-sm text-slate-900">Auditable Vendor Debit Notes ({debitNotes.length})</h3>
-            {debitNotes.length === 0 ? (
-              <div className="text-xs text-slate-500">No absence/maintenance/breakdown debit notes raised yet.</div>
-            ) : (
-              debitNotes.map((dn) => (
-                <div key={dn.id} className="p-3 rounded-lg border border-rose-200 bg-rose-50/40 flex flex-wrap justify-between items-center text-xs gap-2">
-                  <div>
-                    <span className="font-mono font-bold">{dn.debit_note_code}</span> · {dn.vehicle_number} ({dn.attendance_date}) · {dn.reason_type}
-                    <div className="text-slate-600">{dn.description}</div>
-                  </div>
-                  <div className="font-bold text-rose-700">{formatINR(dn.amount)} ({dn.status})</div>
-                </div>
-              ))
-            )}
+          <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
+            <div className="px-4 py-3 border-b font-semibold text-sm text-slate-900">Vendor Debit Notes ({debitNotes.length})</div>
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 border-b text-slate-500 uppercase">
+                <tr>
+                  <th className="px-3 py-2.5">Debit Note</th>
+                  <th className="px-3 py-2.5">Vehicle / Date</th>
+                  <th className="px-3 py-2.5">Reason</th>
+                  <th className="px-3 py-2.5">Amount</th>
+                  <th className="px-3 py-2.5">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {debitNotes.map((d) => (
+                  <tr key={d.id}>
+                    <td className="px-3 py-2.5 font-mono font-bold">{d.debit_note_code}</td>
+                    <td className="px-3 py-2.5">{d.vehicle_number} · {d.attendance_date}</td>
+                    <td className="px-3 py-2.5">{d.reason_type} — {d.description}</td>
+                    <td className="px-3 py-2.5 font-bold text-rose-700">{formatINR(d.amount)}</td>
+                    <td className="px-3 py-2.5">{d.status}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         </div>
       )}
