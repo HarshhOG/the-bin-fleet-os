@@ -5,13 +5,19 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.security import CurrentUser, require_permission
+from app.core.security import CurrentUser, get_current_user, require_permission
 from app.db.session import get_db
 from app.models.finance import Collection, FinancialObligation, TripExpense
-from app.models.fleet import Attendance, Customer, Driver, OdometerLog, Truck, TruckContract, Vendor
+from app.models.fleet import Attendance, Customer, Driver, OdometerLog, Truck, Vendor
 from app.models.tenant import Employee, Team
 from app.models.trip import SLABreach, Trip, TripAssignment, TripDocument, TripDriver, TripMilestone, TripStop
 from app.services.calculation_engine import compute_and_upsert_daily_rental, q2
+from app.services.commercial_accounting import (
+    build_trip_commercial_snapshot,
+    materialize_trip_commercial_obligations,
+    override_trip_commercial_snapshot,
+    resolve_active_contract_for_trip,
+)
 from app.services.config_service import get_effective_config
 from app.services.sla_engine import compute_transit_eta, evaluate_trip_slas, resolve_trip_sla_and_transit_config
 from app.services.workflow_engine import (
@@ -86,6 +92,16 @@ class TripCreate(BaseModel):
     team_id: str | None = None
     stops: list[TripStopIn] = []
     assignments: list[AssignmentIn] = []
+
+
+class TripCommercialOverrideRequest(BaseModel):
+    rental_charging_basis: str | None = None
+    vehicle_rental_amount: Decimal | None = Field(default=None, ge=0)
+    fixed_profit_share_amt: Decimal | None = Field(default=None, ge=0)
+    expense_recovery_rules: dict | None = None
+    other_charges: list[dict] | None = None
+    deductions: list[dict] | None = None
+    reason: str
 
 
 class TripStageTransition(BaseModel):
@@ -192,12 +208,15 @@ def list_trips(
     verification_status: str | None = None,
     financial_status: str | None = None,
     team_id: str | None = None,
+    vendor_id: str | None = None,
     user: CurrentUser = Depends(require_permission("fleet.truck.view")),
     db: Session = Depends(get_db),
 ) -> list[dict]:
     stmt = select(Trip).where(Trip.tenant_id == user.tenant_id)
     if user.is_vendor and user.vendor_id:
         stmt = stmt.where(Trip.vendor_id == user.vendor_id)
+    elif vendor_id:
+        stmt = stmt.where(Trip.vendor_id == vendor_id)
     if operational_status:
         stmt = stmt.where(Trip.operational_status == operational_status)
     if verification_status:
@@ -221,6 +240,7 @@ def list_trips(
             "trip_type": tr.trip_type,
             "booking_date": tr.booking_date.isoformat(),
             "truck_id": tr.truck_id,
+            "vendor_id": tr.vendor_id,
             "vehicle_number": trucks[tr.truck_id].vehicle_number if tr.truck_id in trucks else "",
             "vendor_name": vendors[tr.vendor_id].business_name if tr.vendor_id in vendors else "",
             "customer_name": customers[tr.customer_id].legal_name if tr.customer_id and tr.customer_id in customers else None,
@@ -242,6 +262,8 @@ def list_trips(
             "financial_status": tr.financial_status,
             "pod_received": tr.pod_received,
             "pod_verified": tr.pod_verified,
+            "contract_version_no": tr.contract_version_no,
+            "commercial_snapshot": tr.commercial_snapshot_json,
         }
         for tr in trips
     ]
@@ -287,16 +309,13 @@ def create_trip(
         as_of=created_ts,
     )
 
-    contract = db.scalar(
-        select(TruckContract)
-        .where(
-            TruckContract.tenant_id == user.tenant_id,
-            TruckContract.truck_id == truck.id,
-            TruckContract.status == "ACTIVE",
-            TruckContract.effective_from <= payload.booking_date,
-        )
-        .order_by(TruckContract.version_no.desc())
+    contract = resolve_active_contract_for_trip(
+        db,
+        tenant_id=user.tenant_id,
+        truck_id=truck.id,
+        booking_date=payload.booking_date,
     )
+    commercial_snapshot = build_trip_commercial_snapshot(contract)
 
     eff_team_id = payload.team_id or truck.team_id or user.team_id
     eff_resp_emp_id = payload.responsible_emp_id or truck.assigned_employee_id or user.employee_id
@@ -311,6 +330,8 @@ def create_trip(
         truck_id=truck.id,
         vendor_id=vendor.id,
         contract_id=contract.id if contract else None,
+        contract_version_no=contract.version_no if contract else None,
+        commercial_snapshot_json=commercial_snapshot,
         customer_id=payload.customer_id,
         origin_warehouse_id=payload.origin_warehouse_id or truck.home_warehouse_id,
         origin_location=payload.origin_location,
@@ -435,6 +456,7 @@ def create_trip(
                 amount_settled=Decimal("0.00"),
                 outstanding_amount=q2(payload.expected_revenue_amt),
                 status="OPEN",
+                verification_status="VERIFIED",
             )
             db.add(obl)
             db.flush()
@@ -465,7 +487,13 @@ def create_trip(
         action="CREATE",
         entity_type="TRIP",
         entity_id=trip.id,
-        new_values={"trip_code": trip.trip_code, "truck_id": truck.id, "sla_config_version_id": sla_cfg_id},
+        new_values={
+            "trip_code": trip.trip_code,
+            "truck_id": truck.id,
+            "sla_config_version_id": sla_cfg_id,
+            "contract_id": trip.contract_id,
+            "contract_version_no": trip.contract_version_no,
+        },
     )
     db.commit()
     return {
@@ -473,7 +501,92 @@ def create_trip(
         "trip_code": trip.trip_code,
         "operational_status": trip.operational_status,
         "sla_config_version_id": trip.sla_config_version_id,
+        "contract_id": trip.contract_id,
+        "contract_version_no": trip.contract_version_no,
+        "commercial_snapshot": trip.commercial_snapshot_json,
         "expected_arrival_at": trip.expected_arrival_at.isoformat() if trip.expected_arrival_at else None,
+    }
+
+
+@router.put("/trips/{trip_id}/commercial-snapshot/override")
+def override_trip_commercial_terms(
+    trip_id: str,
+    payload: TripCommercialOverrideRequest,
+    user: CurrentUser = Depends(require_permission("fleet.contract.manage")),
+    db: Session = Depends(get_db),
+) -> dict:
+    if user.is_vendor:
+        raise HTTPException(status_code=403, detail="Vendor users cannot override trip commercial terms")
+    trip = db.get(Trip, trip_id)
+    if not trip or trip.tenant_id != user.tenant_id:
+        raise HTTPException(status_code=404, detail="Trip not found")
+
+    emp = db.get(Employee, user.employee_id) if user.employee_id else None
+    actor_name = emp.full_name if emp else user.email
+    try:
+        updated = override_trip_commercial_snapshot(
+            db,
+            trip=trip,
+            updates=payload.model_dump(exclude={"reason"}),
+            actor_user_id=user.user_id,
+            actor_name=actor_name,
+            actor_roles=",".join(user.roles),
+            reason=payload.reason,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    db.commit()
+    return {
+        "trip_id": trip.id,
+        "trip_code": trip.trip_code,
+        "commercial_snapshot": updated,
+        "commercial_override_at": trip.commercial_override_at.isoformat() if trip.commercial_override_at else None,
+        "commercial_override_reason": trip.commercial_override_reason,
+    }
+
+
+@router.post("/trips/{trip_id}/commercial-obligations/materialize")
+def materialize_trip_commercial_endpoint(
+    trip_id: str,
+    user: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    if user.is_vendor or not (
+        user.has_permission("central_ops.checklist")
+        or user.has_permission("fleet.contract.manage")
+        or user.has_permission("accounts.payment.create")
+    ):
+        raise HTTPException(status_code=403, detail="Insufficient permissions to materialize commercial obligations")
+
+    trip = db.get(Trip, trip_id)
+    if not trip or trip.tenant_id != user.tenant_id:
+        raise HTTPException(status_code=404, detail="Trip not found")
+
+    created = materialize_trip_commercial_obligations(db, trip=trip, actor_user_id=user.user_id)
+    db.commit()
+    all_obls = db.scalars(
+        select(FinancialObligation).where(
+            FinancialObligation.tenant_id == user.tenant_id,
+            FinancialObligation.trip_id == trip.id,
+            FinancialObligation.status != "REVERSED",
+        )
+    ).all()
+    return {
+        "trip_id": trip.id,
+        "created_count": len(created),
+        "obligations": [
+            {
+                "id": o.id,
+                "obligation_code": o.obligation_code,
+                "queue_type": o.queue_type,
+                "obligation_type": o.obligation_type,
+                "direction": o.direction,
+                "amount_due": float(o.amount_due),
+                "outstanding_amount": float(o.outstanding_amount),
+                "status": o.status,
+            }
+            for o in all_obls
+        ],
     }
 
 
@@ -506,6 +619,12 @@ def get_trip_detail(
     emps = {e.id: e for e in db.scalars(select(Employee).where(Employee.id.in_(emp_ids))).all()} if emp_ids else {}
     docs = db.scalars(select(TripDocument).where(TripDocument.trip_id == trip.id)).all()
     expenses = db.scalars(select(TripExpense).where(TripExpense.trip_id == trip.id)).all()
+    obligations = db.scalars(
+        select(FinancialObligation)
+        .where(FinancialObligation.tenant_id == user.tenant_id, FinancialObligation.trip_id == trip.id)
+        .order_by(FinancialObligation.created_at.asc())
+    ).all()
+    exp_obl_map = {o.source_entity_id: o for o in obligations if o.source_entity_type == "TRIP_EXPENSE"}
     col = db.scalar(select(Collection).where(Collection.trip_id == trip.id))
     closure = evaluate_trip_closure_gates(db, trip=trip)
 
@@ -548,6 +667,11 @@ def get_trip_detail(
             "pod_verified": trip.pod_verified,
             "sla_config_version_id": trip.sla_config_version_id,
             "sla_config_snapshot": trip.sla_config_snapshot_json,
+            "contract_id": trip.contract_id,
+            "contract_version_no": trip.contract_version_no,
+            "commercial_snapshot": trip.commercial_snapshot_json,
+            "commercial_override_at": trip.commercial_override_at.isoformat() if trip.commercial_override_at else None,
+            "commercial_override_reason": trip.commercial_override_reason,
         },
         "truck": {"id": truck.id, "vehicle_number": truck.vehicle_number, "vehicle_type": truck.vehicle_type} if truck else None,
         "vendor": {"id": vendor.id, "business_name": vendor.business_name} if vendor else None,
@@ -624,8 +748,28 @@ def get_trip_detail(
                 "responsible_party": e.responsible_party,
                 "verification_status": e.verification_status,
                 "settlement_status": e.settlement_status,
+                "obligation_id": exp_obl_map[e.id].id if e.id in exp_obl_map else None,
+                "obligation_code": exp_obl_map[e.id].obligation_code if e.id in exp_obl_map else None,
+                "obligation_direction": exp_obl_map[e.id].direction if e.id in exp_obl_map else None,
             }
             for e in expenses
+        ],
+        "obligations": [
+            {
+                "id": o.id,
+                "obligation_code": o.obligation_code,
+                "queue_type": o.queue_type,
+                "obligation_type": o.obligation_type,
+                "direction": o.direction,
+                "party_type": o.party_type,
+                "amount_due": float(o.amount_due),
+                "amount_settled": float(o.amount_settled),
+                "outstanding_amount": float(o.outstanding_amount),
+                "status": o.status,
+                "verification_status": o.verification_status,
+                "adjusted_from_obligation_id": o.adjusted_from_obligation_id,
+            }
+            for o in obligations
         ],
         "collection": {
             "id": col.id,

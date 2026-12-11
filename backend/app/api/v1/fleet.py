@@ -17,6 +17,20 @@ from app.services.workflow_engine import record_audit_log
 router = APIRouter(tags=["Fleet & Contracts"])
 
 
+class ContractChargeItem(BaseModel):
+    code: str
+    label: str
+    amount: Decimal = Field(ge=0)
+    direction: str = "VENDOR_OWES_BIN"  # VENDOR_OWES_BIN, BIN_OWES_VENDOR
+    category: str = "CHARGE"  # CHARGE, DEDUCTION, CONTRACTUAL_OBLIGATION
+    active: bool = True
+
+
+class ContractStatusUpdate(BaseModel):
+    status: str  # ACTIVE, INACTIVE, EXPIRED
+    reason: str | None = None
+
+
 class VendorCreate(BaseModel):
     vendor_code: str
     business_name: str
@@ -55,8 +69,11 @@ class ContractCreate(BaseModel):
     effective_from: date
     effective_to: date | None = None
     rental_model: str = "PRORATED_MONTHLY"
+    rental_charging_basis: str = "MONTHLY_PRORATED"  # PER_TRIP, DAILY, MONTHLY_PRORATED, NONE
     monthly_rent: Decimal = Field(default=Decimal("0.00"), ge=0)
     daily_rent: Decimal = Field(default=Decimal("0.00"), ge=0)
+    fixed_trip_rental_amt: Decimal = Field(default=Decimal("0.00"), ge=0)
+    fixed_profit_share_amt: Decimal = Field(default=Decimal("0.00"), ge=0)
     contract_period_days: int = Field(default=30, gt=0)
     included_km: Decimal = Field(default=Decimal("0.00"), ge=0)
     extra_km_rate: Decimal = Field(default=Decimal("0.00"), ge=0)
@@ -74,7 +91,41 @@ class ContractCreate(BaseModel):
     breakdown_treatment: str = "PRO_RATA_DEDUCTION"
     breakdown_penalty_amount: Decimal = Field(default=Decimal("0.00"), ge=0)
     standby_billable: bool = True
+    expense_recovery_rules: dict = Field(default_factory=dict)
+    other_charges: list[ContractChargeItem] = Field(default_factory=list)
+    deductions: list[ContractChargeItem] = Field(default_factory=list)
+    status: str = "ACTIVE"
     amendment_reason: str | None = None
+
+
+def _serialize_contract(c: TruckContract) -> dict:
+    terms = c.commercial_terms_json or {}
+    return {
+        "id": c.id,
+        "contract_code": c.contract_code,
+        "version_no": c.version_no,
+        "truck_id": c.truck_id,
+        "vendor_id": c.vendor_id,
+        "effective_from": c.effective_from.isoformat(),
+        "effective_to": c.effective_to.isoformat() if c.effective_to else None,
+        "rental_model": c.rental_model,
+        "rental_charging_basis": c.rental_charging_basis,
+        "monthly_rent": float(c.monthly_rent),
+        "daily_rent": float(c.daily_rent),
+        "fixed_trip_rental_amt": float(c.fixed_trip_rental_amt),
+        "fixed_profit_share_amt": float(c.fixed_profit_share_amt),
+        "contract_period_days": c.contract_period_days,
+        "included_km": float(c.included_km),
+        "extra_km_rate": float(c.extra_km_rate),
+        "idle_treatment": c.idle_treatment,
+        "idle_billable_pct": float(c.idle_billable_pct),
+        "absent_treatment": c.absent_treatment,
+        "expense_recovery_rules": c.expense_recovery_rules_json or {},
+        "other_charges": terms.get("other_charges", []),
+        "deductions": terms.get("deductions", []),
+        "status": c.status,
+        "amendment_reason": c.amendment_reason,
+    }
 
 
 @router.get("/vendors")
@@ -178,6 +229,25 @@ def create_vendor(
     }
 
 
+@router.get("/vendors/{vendor_id}/contracts")
+def list_vendor_contracts(
+    vendor_id: str,
+    user: CurrentUser = Depends(require_permission("fleet.truck.view")),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    assert_vendor_scope(user, vendor_id)
+    vendor = db.get(Vendor, vendor_id)
+    if not vendor or vendor.tenant_id != user.tenant_id:
+        raise HTTPException(status_code=404, detail="Vendor not found")
+    contracts = db.scalars(
+        select(TruckContract)
+        .where(TruckContract.tenant_id == user.tenant_id, TruckContract.vendor_id == vendor.id)
+        .order_by(TruckContract.effective_from.desc(), TruckContract.version_no.desc())
+    ).all()
+    trucks = {t.id: t.vehicle_number for t in db.scalars(select(Truck).where(Truck.tenant_id == user.tenant_id, Truck.vendor_id == vendor.id)).all()}
+    return [{**_serialize_contract(c), "vehicle_number": trucks.get(c.truck_id, "")} for c in contracts]
+
+
 @router.get("/trucks")
 def list_trucks(
     team_id: str | None = None,
@@ -244,17 +314,7 @@ def list_trucks(
             "joining_date": t.joining_date.isoformat(),
             "current_odometer_km": float(t.current_odometer_km),
             "status": t.status,
-            "active_contract": {
-                "id": c.id,
-                "contract_code": c.contract_code,
-                "version_no": c.version_no,
-                "rental_model": c.rental_model,
-                "monthly_rent": float(c.monthly_rent),
-                "included_km": float(c.included_km),
-                "extra_km_rate": float(c.extra_km_rate),
-                "idle_treatment": c.idle_treatment,
-                "absent_treatment": c.absent_treatment,
-            } if c else None,
+            "active_contract": _serialize_contract(c) if c else None,
         })
     return out
 
@@ -361,26 +421,7 @@ def get_truck_overview(
             "business_name": vendor.business_name,
             "status": vendor.status,
         } if vendor else None,
-        "contracts": [
-            {
-                "id": c.id,
-                "contract_code": c.contract_code,
-                "version_no": c.version_no,
-                "effective_from": c.effective_from.isoformat(),
-                "effective_to": c.effective_to.isoformat() if c.effective_to else None,
-                "rental_model": c.rental_model,
-                "monthly_rent": float(c.monthly_rent),
-                "daily_rent": float(c.daily_rent),
-                "contract_period_days": c.contract_period_days,
-                "included_km": float(c.included_km),
-                "extra_km_rate": float(c.extra_km_rate),
-                "idle_treatment": c.idle_treatment,
-                "idle_billable_pct": float(c.idle_billable_pct),
-                "absent_treatment": c.absent_treatment,
-                "status": c.status,
-            }
-            for c in contracts
-        ],
+        "contracts": [_serialize_contract(c) for c in contracts],
         "documents": [
             {
                 "id": d.id,
@@ -487,21 +528,51 @@ def create_truck_contract(
     if payload.effective_to and payload.effective_to < payload.effective_from:
         raise HTTPException(status_code=422, detail="effective_to cannot precede effective_from")
 
-    active = db.scalars(
+    next_status = (payload.status or "ACTIVE").strip().upper()
+    if next_status not in ("ACTIVE", "DRAFT", "INACTIVE", "EXPIRED"):
+        raise HTTPException(status_code=422, detail="Invalid contract status")
+
+    all_existing = db.scalars(
         select(TruckContract).where(
             TruckContract.tenant_id == user.tenant_id,
             TruckContract.truck_id == truck.id,
-            TruckContract.status == "ACTIVE",
         )
     ).all()
-    max_ver = 0
+    max_ver = max((c.version_no for c in all_existing), default=0)
     supersedes_id = None
-    for old in active:
-        max_ver = max(max_ver, old.version_no)
-        if old.effective_to is None or old.effective_to >= payload.effective_from:
-            old.effective_to = payload.effective_from - timedelta(days=1)
-            old.status = "SUPERSEDED"
-            supersedes_id = old.id
+    if next_status == "ACTIVE":
+        for old in all_existing:
+            if old.status == "ACTIVE":
+                if old.effective_to is None or old.effective_to >= payload.effective_from:
+                    old.effective_to = payload.effective_from - timedelta(days=1)
+                    old.status = "SUPERSEDED"
+                    supersedes_id = old.id
+
+    other_charges = [
+        {
+            "code": chg.code.strip().upper(),
+            "label": chg.label.strip(),
+            "amount": float(chg.amount),
+            "direction": chg.direction.strip().upper(),
+            "category": chg.category.strip().upper(),
+            "active": chg.active,
+        }
+        for chg in payload.other_charges
+    ]
+    deductions = [
+        {
+            "code": d.code.strip().upper(),
+            "label": d.label.strip(),
+            "amount": float(d.amount),
+            "direction": "BIN_OWES_VENDOR",
+            "category": d.category.strip().upper(),
+            "active": d.active,
+        }
+        for d in payload.deductions
+    ]
+
+    model_fields = payload.model_dump(exclude={"expense_recovery_rules", "other_charges", "deductions", "status"})
+    model_fields["rental_charging_basis"] = payload.rental_charging_basis.strip().upper()
 
     contract = TruckContract(
         tenant_id=user.tenant_id,
@@ -509,10 +580,12 @@ def create_truck_contract(
         vendor_id=truck.vendor_id,
         version_no=max_ver + 1,
         supersedes_contract_id=supersedes_id,
-        status="ACTIVE",
+        status=next_status,
+        expense_recovery_rules_json=payload.expense_recovery_rules,
+        commercial_terms_json={"other_charges": other_charges, "deductions": deductions},
         created_by=user.user_id,
         approved_by=user.user_id,
-        **payload.model_dump(),
+        **model_fields,
     )
     db.add(contract)
     db.flush()
@@ -524,8 +597,48 @@ def create_truck_contract(
         action="CREATE",
         entity_type="TRUCK_CONTRACT",
         entity_id=contract.id,
-        new_values={"contract_code": contract.contract_code, "version_no": contract.version_no},
+        new_values={
+            "contract_code": contract.contract_code,
+            "version_no": contract.version_no,
+            "fixed_trip_rental_amt": str(contract.fixed_trip_rental_amt),
+            "fixed_profit_share_amt": str(contract.fixed_profit_share_amt),
+            "status": contract.status,
+        },
         reason=payload.amendment_reason,
     )
     db.commit()
-    return {"id": contract.id, "contract_code": contract.contract_code, "version_no": contract.version_no}
+    return _serialize_contract(contract)
+
+
+@router.patch("/contracts/{contract_id}/status")
+def update_contract_status(
+    contract_id: str,
+    payload: ContractStatusUpdate,
+    user: CurrentUser = Depends(require_permission("fleet.contract.manage")),
+    db: Session = Depends(get_db),
+) -> dict:
+    contract = db.get(TruckContract, contract_id)
+    if not contract or contract.tenant_id != user.tenant_id:
+        raise HTTPException(status_code=404, detail="Contract not found")
+    assert_vendor_scope(user, contract.vendor_id)
+    next_status = (payload.status or "").strip().upper()
+    if next_status not in ("ACTIVE", "INACTIVE", "EXPIRED", "DRAFT"):
+        raise HTTPException(status_code=422, detail="Invalid contract status")
+
+    old_status = contract.status
+    contract.status = next_status
+    contract.last_modified_by = user.user_id
+    record_audit_log(
+        db,
+        tenant_id=user.tenant_id,
+        actor_user_id=user.user_id,
+        actor_role=",".join(user.roles),
+        action="STATUS_CHANGE",
+        entity_type="TRUCK_CONTRACT",
+        entity_id=contract.id,
+        old_values={"status": old_status},
+        new_values={"status": next_status},
+        reason=payload.reason,
+    )
+    db.commit()
+    return _serialize_contract(contract)

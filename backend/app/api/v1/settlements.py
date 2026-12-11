@@ -20,6 +20,7 @@ from app.models.fleet import Truck, Vendor
 from app.models.tenant import Employee, Team
 from app.models.trip import Trip
 from app.services.calculation_engine import generate_vendor_settlement_draft, q2
+from app.services.commercial_accounting import build_vendor_consolidated_accounting
 from app.services.statement_export import build_vendor_statement, export_statement_pdf, export_statement_xlsx
 from app.services.workflow_engine import next_code, post_vendor_ledger_entry, record_audit_log
 
@@ -44,12 +45,27 @@ class StatementGenerateRequest(BaseModel):
     statement_type: str  # VENDOR_PAYABLE, VENDOR_COLLECTION, VEHICLE_OUTSTANDING, VENDOR_ACKNOWLEDGEMENT
     period_start: date
     period_end: date
+    document_category: str = "STATEMENT"  # STATEMENT, INVOICE, SETTLEMENT
+    trip_ids: list[str] = Field(default_factory=list)
 
 
 class StatementAckRequest(BaseModel):
     acknowledgement_status: str  # DRAFT, SENT, ACKNOWLEDGED, DISPUTED, RECONCILED
     acknowledged_by_name: str | None = None
     dispute_notes: str | None = None
+
+
+@router.get("/vendors/{vendor_id}/consolidated-accounting")
+def get_vendor_consolidated_accounting(
+    vendor_id: str,
+    user: CurrentUser = Depends(require_permission("fleet.truck.view")),
+    db: Session = Depends(get_db),
+) -> dict:
+    assert_vendor_scope(user, vendor_id)
+    vendor = db.get(Vendor, vendor_id)
+    if not vendor or vendor.tenant_id != user.tenant_id:
+        raise HTTPException(status_code=404, detail="Vendor not found")
+    return build_vendor_consolidated_accounting(db, tenant_id=user.tenant_id, vendor=vendor)
 
 
 @router.get("/vendors/{vendor_id}/ledger")
@@ -98,6 +114,7 @@ def get_vendor_ledger(
                 "id": e.id,
                 "entry_date": e.entry_date.isoformat(),
                 "entry_type": e.entry_type,
+                "ledger_bucket": e.ledger_bucket,
                 "reference_type": e.reference_type,
                 "truck_id": e.truck_id,
                 "vehicle_number": trucks.get(e.truck_id, "") if e.truck_id else None,
@@ -144,7 +161,10 @@ def traceable_ledger(
     user: CurrentUser = Depends(require_permission("fleet.truck.view")),
     db: Session = Depends(get_db),
 ) -> dict:
-    stmt = select(FinancialObligation).where(FinancialObligation.tenant_id == user.tenant_id)
+    stmt = select(FinancialObligation).where(
+        FinancialObligation.tenant_id == user.tenant_id,
+        FinancialObligation.status != "REVERSED",
+    )
     if user.is_vendor and user.vendor_id:
         stmt = stmt.where(FinancialObligation.vendor_id == user.vendor_id)
     elif vendor_id:
@@ -181,6 +201,7 @@ def traceable_ledger(
                 "id": o.id,
                 "obligation_code": o.obligation_code,
                 "queue_type": o.queue_type,
+                "obligation_type": o.obligation_type,
                 "direction": o.direction,
                 "vendor_id": o.vendor_id,
                 "vendor_name": vendors.get(o.vendor_id or "", ""),
@@ -196,6 +217,8 @@ def traceable_ledger(
                 "amount_settled": float(o.amount_settled),
                 "outstanding_amount": float(o.outstanding_amount),
                 "status": o.status,
+                "verification_status": o.verification_status,
+                "source_snapshot": o.source_snapshot_json,
                 "created_at": o.created_at.isoformat(),
             }
             for o in obls
@@ -332,6 +355,7 @@ def approve_and_lock_settlement(
             amount_settled=Decimal("0.00"),
             outstanding_amount=q2(settlement.net_payable_amt),
             status="OPEN",
+            verification_status="VERIFIED",
         )
         db.add(obl)
         db.flush()
@@ -345,6 +369,7 @@ def approve_and_lock_settlement(
             vendor_id=settlement.vendor_id,
             entry_date=settlement.period_end,
             entry_type="MONTHLY_RENTAL",
+            ledger_bucket="PAYABLE",
             reference_type="VENDOR_SETTLEMENT",
             reference_id=settlement.id,
             credit_amount=rental_plus_km,
@@ -438,18 +463,45 @@ def generate_statement(
             period_start=payload.period_start,
             period_end=payload.period_end,
             generated_by=user.user_id,
+            document_category=payload.document_category,
+            trip_ids=payload.trip_ids,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    record_audit_log(
+        db,
+        tenant_id=user.tenant_id,
+        actor_user_id=user.user_id,
+        actor_role=",".join(user.roles),
+        action="STATEMENT_GENERATE",
+        entity_type="VENDOR_STATEMENT",
+        entity_id=stmt.id,
+        new_values={
+            "statement_code": stmt.statement_code,
+            "document_category": stmt.document_category,
+            "selected_trips": stmt.selected_trip_ids_json,
+            "closing_balance": str(stmt.closing_balance),
+        },
+    )
     db.commit()
     return {
         "id": stmt.id,
         "statement_code": stmt.statement_code,
         "statement_type": stmt.statement_type,
+        "document_category": stmt.document_category,
         "acknowledgement_status": stmt.acknowledgement_status,
+        "opening_outstanding": float(stmt.opening_outstanding),
+        "new_bills": float(stmt.new_bills),
+        "credit_notes_amt": float(stmt.credit_notes_amt),
+        "payments_amt": float(stmt.payments_amt),
+        "adjustments_amt": float(stmt.adjustments_amt),
+        "gross_receivable_amt": float(stmt.gross_receivable_amt),
+        "gross_payable_amt": float(stmt.gross_payable_amt),
         "net_payable": float(stmt.net_payable),
         "net_receivable": float(stmt.net_receivable),
         "closing_balance": float(stmt.closing_balance),
+        "selected_trip_ids": stmt.selected_trip_ids_json,
+        "snapshot": stmt.statement_snapshot_json,
     }
 
 
@@ -471,6 +523,7 @@ def list_statements(
             "id": s.id,
             "statement_code": s.statement_code,
             "statement_type": s.statement_type,
+            "document_category": s.document_category,
             "vendor_id": s.vendor_id,
             "vendor_name": vendors.get(s.vendor_id, ""),
             "period_start": s.period_start.isoformat(),
@@ -482,9 +535,13 @@ def list_statements(
             "credit_notes_amt": float(s.credit_notes_amt),
             "advances_amt": float(s.advances_amt),
             "payments_amt": float(s.payments_amt),
+            "adjustments_amt": float(s.adjustments_amt),
+            "gross_receivable_amt": float(s.gross_receivable_amt),
+            "gross_payable_amt": float(s.gross_payable_amt),
             "net_payable": float(s.net_payable),
             "net_receivable": float(s.net_receivable),
             "closing_balance": float(s.closing_balance),
+            "selected_trip_ids": s.selected_trip_ids_json,
             "acknowledgement_status": s.acknowledgement_status,
             "snapshot": s.statement_snapshot_json,
         }
