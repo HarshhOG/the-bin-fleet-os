@@ -79,6 +79,8 @@ interface ConsolidatedAccounting {
     contract_code: string | null;
     contract_version_no: number | null;
     is_overridden: boolean;
+    snapshot_vehicle_rental?: number;
+    snapshot_profit_share?: number;
     vendor_owes_bin: {
       vehicle_rental: number;
       fixed_profit_share: number;
