@@ -140,6 +140,13 @@ class FinancialObligation(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "financial_obligations"
     __table_args__ = (
         UniqueConstraint("tenant_id", "obligation_code"),
+        UniqueConstraint(
+            "tenant_id",
+            "source_entity_type",
+            "source_entity_id",
+            "obligation_type",
+            name="uq_fin_obl_source_identity",
+        ),
         Index("ix_fin_obls_vendor_team", "tenant_id", "vendor_id", "team_id", "status"),
     )
 
@@ -164,6 +171,11 @@ class FinancialObligation(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     outstanding_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
     due_date: Mapped[date | None] = mapped_column(Date)
     status: Mapped[str] = mapped_column(String(24), default="OPEN", nullable=False)
+    verification_status: Mapped[str] = mapped_column(String(24), default="VERIFIED", nullable=False)
+    adjusted_from_obligation_id: Mapped[str | None] = mapped_column(
+        ForeignKey("financial_obligations.id", name="fk_fin_obls_adjusted_from")
+    )
+    source_snapshot_json: Mapped[dict | None] = mapped_column(JSON)
     exception_reason: Mapped[str | None] = mapped_column(Text)
     exception_approved_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
 
@@ -325,6 +337,7 @@ class VendorLedger(Base, UUIDPrimaryKeyMixin):
     vendor_id: Mapped[str] = mapped_column(ForeignKey("vendors.id"), nullable=False)
     entry_date: Mapped[date] = mapped_column(Date, nullable=False)
     entry_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    ledger_bucket: Mapped[str] = mapped_column(String(24), default="PAYABLE", nullable=False)
     reference_type: Mapped[str] = mapped_column(String(40), nullable=False)
     reference_id: Mapped[str] = mapped_column(String(36), nullable=False)
     trip_id: Mapped[str | None] = mapped_column(ForeignKey("trips.id"))
@@ -347,6 +360,7 @@ class VendorStatement(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), nullable=False)
     statement_code: Mapped[str] = mapped_column(String(40), nullable=False)
     statement_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    document_category: Mapped[str] = mapped_column(String(24), default="STATEMENT", nullable=False)
     vendor_id: Mapped[str] = mapped_column(ForeignKey("vendors.id"), nullable=False)
     period_start: Mapped[date] = mapped_column(Date, nullable=False)
     period_end: Mapped[date] = mapped_column(Date, nullable=False)
@@ -357,9 +371,13 @@ class VendorStatement(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     credit_notes_amt: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=Decimal("0.00"), nullable=False)
     advances_amt: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=Decimal("0.00"), nullable=False)
     payments_amt: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=Decimal("0.00"), nullable=False)
+    adjustments_amt: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=Decimal("0.00"), nullable=False)
+    gross_receivable_amt: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=Decimal("0.00"), nullable=False)
+    gross_payable_amt: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=Decimal("0.00"), nullable=False)
     net_payable: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=Decimal("0.00"), nullable=False)
     net_receivable: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=Decimal("0.00"), nullable=False)
     closing_balance: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=Decimal("0.00"), nullable=False)
+    selected_trip_ids_json: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     acknowledgement_status: Mapped[str] = mapped_column(String(24), default="DRAFT", nullable=False)
     acknowledged_by_name: Mapped[str | None] = mapped_column(String(150))
     acknowledged_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
