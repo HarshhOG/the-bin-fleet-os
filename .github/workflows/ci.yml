@@ -110,7 +110,7 @@ jobs:
       - name: Install dependencies
         run: npm install
       - name: Run frontend unit & isolation tests
-        run: node --experimental-strip-types --test tests/scopedSession.test.ts tests/adminHelpers.test.ts
+        run: node --experimental-strip-types --test tests/scopedSession.test.ts tests/adminHelpers.test.ts tests/commercialAccounting.test.ts
       - name: Production Next.js build
         run: npm run build
       - name: TypeScript typecheck
