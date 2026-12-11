@@ -9,6 +9,7 @@ from app.core.security import CurrentUser, require_permission
 from app.db.session import get_db
 from app.models.finance import (
     ExpenseCategory,
+    FinancialObligation,
     LiabilityParty,
     TripExpense,
     TripExpenseRevision,
@@ -144,10 +145,24 @@ def list_expenses(
         {tr.id: tr.vehicle_number for tr in db.scalars(select(Truck).where(Truck.tenant_id == user.tenant_id, Truck.id.in_(truck_ids))).all()}
         if truck_ids else {}
     )
+    exp_ids = [e.id for e in rows]
+    obls = (
+        {
+            o.source_entity_id: o
+            for o in db.scalars(
+                select(FinancialObligation).where(
+                    FinancialObligation.tenant_id == user.tenant_id,
+                    FinancialObligation.source_entity_type == "TRIP_EXPENSE",
+                    FinancialObligation.source_entity_id.in_(exp_ids),
+                )
+            ).all()
+        }
+        if exp_ids else {}
+    )
     revs_by_exp: dict[str, list[dict]] = {}
     revs = db.scalars(
         select(TripExpenseRevision)
-        .where(TripExpenseRevision.trip_expense_id.in_([e.id for e in rows]))
+        .where(TripExpenseRevision.trip_expense_id.in_(exp_ids))
         .order_by(TripExpenseRevision.revision_no.asc())
     ).all()
     for r in revs:
@@ -193,6 +208,10 @@ def list_expenses(
             "verification_status": e.verification_status,
             "verification_remarks": e.verification_remarks,
             "settlement_status": e.settlement_status,
+            "obligation_id": obls[e.id].id if e.id in obls else None,
+            "obligation_code": obls[e.id].obligation_code if e.id in obls else None,
+            "obligation_direction": obls[e.id].direction if e.id in obls else None,
+            "obligation_status": obls[e.id].status if e.id in obls else None,
             "revisions": revs_by_exp.get(e.id, []),
         }
         for e in rows

@@ -3,9 +3,19 @@
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useEffect, useState } from "react";
-import { CheckCircle2, Clock, Lock, MapPin, XCircle } from "lucide-react";
+import { CheckCircle2, Clock, FileSpreadsheet, Lock, MapPin, ShieldAlert, XCircle } from "lucide-react";
 import { apiFetch, formatINR } from "@/lib/api";
 import { BootstrapLiabilityShape, resolveEffectiveLiabilityOptions } from "@/lib/adminHelpers";
+import { formatBasisLabel, normalizeChargePayload } from "@/lib/commercialHelpers";
+
+interface CommercialChargeItem {
+  code: string;
+  label: string;
+  amount: number;
+  direction: string;
+  category: string;
+  active: boolean;
+}
 
 interface TripDetail {
   trip: {
@@ -30,6 +40,29 @@ interface TripDetail {
     financial_status: string;
     pod_received: boolean;
     pod_verified: boolean;
+    contract_id?: string | null;
+    contract_version_no?: number | null;
+    commercial_override_at?: string | null;
+    commercial_override_reason?: string | null;
+    commercial_snapshot?: {
+      has_contract: boolean;
+      contract_id: string | null;
+      contract_code: string | null;
+      contract_version_no: number | null;
+      rental_charging_basis: string;
+      vehicle_rental_amount: number;
+      fixed_profit_share_amt: number;
+      expense_recovery_rules?: { notes?: string };
+      other_charges?: CommercialChargeItem[];
+      deductions?: CommercialChargeItem[];
+      is_overridden?: boolean;
+      override_history?: Array<{
+        override_no: number;
+        overridden_by_name: string;
+        overridden_at: string;
+        reason: string;
+      }>;
+    } | null;
   };
   truck: { id: string; vehicle_number: string; vehicle_type: string } | null;
   vendor: { id: string; business_name: string } | null;
@@ -61,6 +94,23 @@ interface TripDetail {
     paid_by_type: string;
     responsible_party: string;
     verification_status: string;
+    obligation_id?: string | null;
+    obligation_code?: string | null;
+    obligation_direction?: string | null;
+  }>;
+  obligations?: Array<{
+    id: string;
+    obligation_code: string;
+    queue_type: string;
+    obligation_type: string;
+    direction: string;
+    party_type: string;
+    amount_due: number;
+    amount_settled: number;
+    outstanding_amount: number;
+    status: string;
+    verification_status: string;
+    adjusted_from_obligation_id: string | null;
   }>;
   closure_eligibility: {
     eligible_for_closure: boolean;
@@ -109,6 +159,13 @@ export default function TripDetailPage() {
   const [locText, setLocText] = useState("");
   const [locOdo, setLocOdo] = useState("");
   const [podRef, setPodRef] = useState("");
+  const [showOverrideForm, setShowOverrideForm] = useState(false);
+  const [ovBasis, setOvBasis] = useState("PER_TRIP");
+  const [ovRentalAmt, setOvRentalAmt] = useState("0");
+  const [ovProfitAmt, setOvProfitAmt] = useState("0");
+  const [ovReason, setOvReason] = useState("");
+  const [ovCharges, setOvCharges] = useState<Array<{ code: string; label: string; amount: string }>>([]);
+  const [ovDeductions, setOvDeductions] = useState<Array<{ code: string; label: string; amount: string }>>([]);
   const [msg, setMsg] = useState("");
   const [err, setErr] = useState("");
 
@@ -131,6 +188,18 @@ export default function TripDetailPage() {
     }
     setExpenseOverrides(nextOv);
     if (res.trip.ending_km) setEndKm(String(res.trip.ending_km));
+    if (res.trip.commercial_snapshot) {
+      const snap = res.trip.commercial_snapshot;
+      setOvBasis(snap.rental_charging_basis || "PER_TRIP");
+      setOvRentalAmt(String(snap.vehicle_rental_amount ?? 0));
+      setOvProfitAmt(String(snap.fixed_profit_share_amt ?? 0));
+      setOvCharges(
+        (snap.other_charges || []).map((c) => ({ code: c.code, label: c.label, amount: String(c.amount) })),
+      );
+      setOvDeductions(
+        (snap.deductions || []).map((d) => ({ code: d.code, label: d.label, amount: String(d.amount) })),
+      );
+    }
   }
 
   useEffect(() => {
@@ -138,6 +207,45 @@ export default function TripDetailPage() {
   }, [id]);
 
   const liabilityOptions = resolveEffectiveLiabilityOptions(masters);
+
+  async function submitSnapshotOverride(e: React.FormEvent) {
+    e.preventDefault();
+    setErr("");
+    setMsg("");
+    try {
+      await apiFetch(`/trips/${id}/commercial-snapshot/override`, {
+        method: "PUT",
+        body: JSON.stringify({
+          rental_charging_basis: ovBasis,
+          vehicle_rental_amount: Number(ovRentalAmt || 0),
+          fixed_profit_share_amt: Number(ovProfitAmt || 0),
+          other_charges: normalizeChargePayload(ovCharges, "VENDOR_OWES_BIN", "CHARGE"),
+          deductions: normalizeChargePayload(ovDeductions, "BIN_OWES_VENDOR", "DEDUCTION"),
+          reason: ovReason.trim(),
+        }),
+      });
+      setShowOverrideForm(false);
+      setOvReason("");
+      setMsg("Trip commercial snapshot overridden with audit log.");
+      await load();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Failed to override commercial terms");
+    }
+  }
+
+  async function materializeCommercial() {
+    setErr("");
+    setMsg("");
+    try {
+      const res = await apiFetch<{ created_count: number }>(`/trips/${id}/commercial-obligations/materialize`, {
+        method: "POST",
+      });
+      setMsg(`Commercial obligations synced (${res.created_count} newly materialized).`);
+      await load();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Failed to materialize obligations");
+    }
+  }
 
   async function recordMilestone(code: string) {
     setErr("");
@@ -240,6 +348,8 @@ export default function TripDetailPage() {
   const editableExpenses = data.expenses.filter(
     (ex) => ex.verification_status !== "APPROVED" && ex.verification_status !== "REJECTED",
   );
+  const snap = trip.commercial_snapshot;
+  const obligations = data.obligations || [];
 
   return (
     <div className="space-y-6">
@@ -276,6 +386,172 @@ export default function TripDetailPage() {
                 {b.breach_type} (+{b.hours_delayed}h)
               </span>
             ))}
+          </div>
+        )}
+      </div>
+
+      {/* Commercial Snapshot & Trip Financial Accounting */}
+      <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+          <div>
+            <h2 className="font-semibold text-slate-900 flex items-center gap-2">
+              <FileSpreadsheet className="w-4 h-4 text-emerald-700" />
+              Commercial Contract Snapshot & Accounting
+              {snap?.is_overridden && (
+                <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[11px] font-bold flex items-center gap-1">
+                  <ShieldAlert className="w-3 h-3" /> OVERRIDDEN
+                </span>
+              )}
+            </h2>
+            <p className="text-xs text-slate-500">
+              {snap?.has_contract
+                ? `Pinned at creation: ${snap.contract_code} (v${snap.contract_version_no}) — immune to later contract edits`
+                : "No active vehicle contract matched booking date; using default trip snapshot."}
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button
+              onClick={() => setShowOverrideForm((v) => !v)}
+              className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              {showOverrideForm ? "Cancel Override" : "Override Commercial Terms"}
+            </button>
+            <button
+              onClick={materializeCommercial}
+              className="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800"
+            >
+              Materialize Commercial Obligations
+            </button>
+          </div>
+        </div>
+
+        {snap && (
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+            <div className="bg-slate-50 rounded-lg p-3">
+              <div className="text-slate-500">Charging Basis</div>
+              <div className="font-bold text-slate-900 mt-1">{formatBasisLabel(snap.rental_charging_basis)}</div>
+            </div>
+            <div className="bg-slate-50 rounded-lg p-3">
+              <div className="text-slate-500">Vehicle Rental (Vendor Owes BIN)</div>
+              <div className="font-bold text-slate-900 mt-1">{formatINR(snap.vehicle_rental_amount || 0)}</div>
+            </div>
+            <div className="bg-slate-50 rounded-lg p-3">
+              <div className="text-slate-500">Fixed BIN Profit Share</div>
+              <div className="font-bold text-emerald-700 mt-1">{formatINR(snap.fixed_profit_share_amt || 0)}</div>
+            </div>
+            <div className="bg-slate-50 rounded-lg p-3">
+              <div className="text-slate-500">Charges / Deductions</div>
+              <div className="font-bold text-slate-900 mt-1">
+                +{(snap.other_charges || []).length} charges · -{(snap.deductions || []).length} deductions
+              </div>
+            </div>
+          </div>
+        )}
+
+        {showOverrideForm && (
+          <form onSubmit={submitSnapshotOverride} className="border border-amber-300 bg-amber-50/40 rounded-xl p-4 space-y-3 text-xs">
+            <div className="font-semibold text-slate-900">Trip-Level Commercial Override (Mandatory Audit Reason)</div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block font-semibold text-slate-600">Rental Charging Basis</label>
+                <select value={ovBasis} onChange={(e) => setOvBasis(e.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 bg-white">
+                  <option value="PER_TRIP">PER_TRIP</option>
+                  <option value="DAILY">DAILY</option>
+                  <option value="MONTHLY_PRORATED">MONTHLY_PRORATED</option>
+                  <option value="NONE">NONE</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600">Vehicle Rental (₹)</label>
+                <input type="number" step="0.01" min={0} value={ovRentalAmt} onChange={(e) => setOvRentalAmt(e.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 bg-white" />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600">Fixed Profit Share (₹)</label>
+                <input type="number" step="0.01" min={0} value={ovProfitAmt} onChange={(e) => setOvProfitAmt(e.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 bg-white" />
+              </div>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className="bg-white border border-slate-200 rounded-lg p-2.5 space-y-1.5">
+                <div className="flex justify-between items-center font-semibold">
+                  <span>Other Charges (Vendor Owes BIN)</span>
+                  <button type="button" onClick={() => setOvCharges((p) => [...p, { code: `CHG_${p.length + 1}`, label: "", amount: "" }])} className="px-2 py-0.5 rounded bg-slate-900 text-white text-[10px]">+ Add</button>
+                </div>
+                {ovCharges.map((c, idx) => (
+                  <div key={idx} className="grid grid-cols-3 gap-1">
+                    <input value={c.code} placeholder="Code" onChange={(e) => setOvCharges((p) => p.map((x, i) => (i === idx ? { ...x, code: e.target.value } : x)))} className="rounded border px-2 py-1" />
+                    <input value={c.label} placeholder="Label" onChange={(e) => setOvCharges((p) => p.map((x, i) => (i === idx ? { ...x, label: e.target.value } : x)))} className="rounded border px-2 py-1" />
+                    <input type="number" step="0.01" value={c.amount} placeholder="₹" onChange={(e) => setOvCharges((p) => p.map((x, i) => (i === idx ? { ...x, amount: e.target.value } : x)))} className="rounded border px-2 py-1" />
+                  </div>
+                ))}
+              </div>
+              <div className="bg-white border border-slate-200 rounded-lg p-2.5 space-y-1.5">
+                <div className="flex justify-between items-center font-semibold">
+                  <span>Deductions (BIN Owes Vendor)</span>
+                  <button type="button" onClick={() => setOvDeductions((p) => [...p, { code: `DED_${p.length + 1}`, label: "", amount: "" }])} className="px-2 py-0.5 rounded bg-slate-900 text-white text-[10px]">+ Add</button>
+                </div>
+                {ovDeductions.map((d, idx) => (
+                  <div key={idx} className="grid grid-cols-3 gap-1">
+                    <input value={d.code} placeholder="Code" onChange={(e) => setOvDeductions((p) => p.map((x, i) => (i === idx ? { ...x, code: e.target.value } : x)))} className="rounded border px-2 py-1" />
+                    <input value={d.label} placeholder="Label" onChange={(e) => setOvDeductions((p) => p.map((x, i) => (i === idx ? { ...x, label: e.target.value } : x)))} className="rounded border px-2 py-1" />
+                    <input type="number" step="0.01" value={d.amount} placeholder="₹" onChange={(e) => setOvDeductions((p) => p.map((x, i) => (i === idx ? { ...x, amount: e.target.value } : x)))} className="rounded border px-2 py-1" />
+                  </div>
+                ))}
+              </div>
+            </div>
+            <div>
+              <label className="block font-semibold text-slate-600">Override Reason *</label>
+              <input required value={ovReason} onChange={(e) => setOvReason(e.target.value)} placeholder="Special lane rate approved by Operations Head" className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 bg-white" />
+            </div>
+            <div className="flex justify-end">
+              <button type="submit" className="px-4 py-1.5 rounded-lg bg-amber-700 text-white font-semibold">Save Audited Override</button>
+            </div>
+          </form>
+        )}
+
+        {snap?.override_history && snap.override_history.length > 0 && (
+          <div className="text-xs border-t border-slate-100 pt-2 space-y-1">
+            <div className="font-semibold text-slate-700">Override Audit History:</div>
+            {snap.override_history.map((h) => (
+              <div key={h.override_no} className="text-slate-600">
+                #{h.override_no} · {h.overridden_by_name} ({new Date(h.overridden_at).toLocaleString()}): <strong>{h.reason}</strong>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {obligations.length > 0 && (
+          <div className="border-t border-slate-100 pt-3 overflow-x-auto">
+            <div className="text-xs font-semibold text-slate-800 mb-2">Trip Financial Obligations (Gross Receivables & Payables Kept Separate)</div>
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 text-slate-500 uppercase">
+                <tr>
+                  <th className="px-3 py-2">Code</th>
+                  <th className="px-3 py-2">Direction</th>
+                  <th className="px-3 py-2">Type</th>
+                  <th className="px-3 py-2">Due</th>
+                  <th className="px-3 py-2">Settled</th>
+                  <th className="px-3 py-2">Outstanding</th>
+                  <th className="px-3 py-2">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {obligations.map((o) => (
+                  <tr key={o.id}>
+                    <td className="px-3 py-2 font-mono font-semibold">{o.obligation_code}</td>
+                    <td className="px-3 py-2">
+                      <span className={`px-2 py-0.5 rounded font-semibold ${o.direction === "RECEIVABLE" ? "bg-sky-100 text-sky-800" : "bg-amber-100 text-amber-800"}`}>
+                        {o.direction === "RECEIVABLE" ? "VENDOR/CUST -> BIN" : "BIN -> PARTY"} ({o.direction})
+                      </span>
+                    </td>
+                    <td className="px-3 py-2">{o.obligation_type}</td>
+                    <td className="px-3 py-2">{formatINR(o.amount_due)}</td>
+                    <td className="px-3 py-2 text-emerald-700">{formatINR(o.amount_settled)}</td>
+                    <td className="px-3 py-2 font-bold text-rose-700">{formatINR(o.outstanding_amount)}</td>
+                    <td className="px-3 py-2 font-semibold">{o.status}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         )}
       </div>
@@ -347,8 +623,11 @@ export default function TripDetailPage() {
                   };
                   return (
                     <div key={ex.id} className="p-2 rounded bg-white border border-slate-200 space-y-1.5">
-                      <div className="text-xs font-semibold text-slate-800">
-                        {ex.expense_code} · {formatINR(ex.amount)} — {ex.description}
+                      <div className="flex justify-between text-xs font-semibold text-slate-800">
+                        <span>{ex.expense_code} · {formatINR(ex.amount)} — {ex.description}</span>
+                        {ex.obligation_code && (
+                          <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-700">{ex.obligation_code}</span>
+                        )}
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
                         <select

@@ -13,6 +13,7 @@ from app.models.fleet import Truck, Vendor
 from app.models.ops import VerificationChecklist, VerificationItem
 from app.models.trip import Trip
 from app.services.calculation_engine import q2
+from app.services.commercial_accounting import materialize_trip_commercial_obligations
 from app.services.workflow_engine import (
     ensure_central_ops_checklist,
     materialize_expense_obligations,
@@ -303,5 +304,13 @@ def finalize_trip_verification(
     checklist.remarks = payload.remarks
     checklist.verified_at = datetime.now(timezone.utc)
 
+    created_comm = []
+    if payload.outcome in ("APPROVED", "PARTIALLY_APPROVED"):
+        created_comm = materialize_trip_commercial_obligations(db, trip=trip, actor_user_id=user.user_id)
+
     db.commit()
-    return {"trip_id": trip.id, "verification_status": trip.verification_status}
+    return {
+        "trip_id": trip.id,
+        "verification_status": trip.verification_status,
+        "commercial_obligations_created": [o.obligation_code for o in created_comm],
+    }

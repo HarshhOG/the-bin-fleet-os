@@ -20,6 +20,13 @@ class Trip(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     truck_id: Mapped[str] = mapped_column(ForeignKey("trucks.id"), nullable=False)
     vendor_id: Mapped[str] = mapped_column(ForeignKey("vendors.id"), nullable=False)
     contract_id: Mapped[str | None] = mapped_column(ForeignKey("truck_contracts.id"))
+    contract_version_no: Mapped[int | None] = mapped_column(SmallInteger)
+    commercial_snapshot_json: Mapped[dict | None] = mapped_column(JSON)
+    commercial_override_by: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", name="fk_trips_commercial_override_by_users")
+    )
+    commercial_override_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    commercial_override_reason: Mapped[str | None] = mapped_column(Text)
     customer_id: Mapped[str | None] = mapped_column(ForeignKey("customers.id"))
     origin_warehouse_id: Mapped[str | None] = mapped_column(ForeignKey("warehouses.id"))
     origin_location: Mapped[str] = mapped_column(String(255), nullable=False)

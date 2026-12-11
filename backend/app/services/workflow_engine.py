@@ -37,6 +37,19 @@ ELEVEN_POINT_CHECKS = [
     ("RESPONSIBILITIES_ASSIGNED", "Trip responsibilities assigned"),
 ]
 
+RECEIVABLE_LEDGER_ENTRY_TYPES = frozenset(
+    {
+        "DEBIT_NOTE",
+        "VEHICLE_RENTAL",
+        "PROFIT_SHARE",
+        "OTHER_VENDOR_CHARGE",
+        "RECEIPT_RECEIVED",
+        "ADVANCE_RECEIVED",
+        "VENDOR_RECOVERY",
+        "RECEIVABLE_ADJUSTMENT",
+    }
+)
+
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -104,6 +117,7 @@ def post_vendor_ledger_entry(
     created_by: str,
     debit_amount: Decimal = Decimal("0.00"),
     credit_amount: Decimal = Decimal("0.00"),
+    ledger_bucket: str | None = None,
     trip_id: str | None = None,
     truck_id: str | None = None,
     team_id: str | None = None,
@@ -119,6 +133,12 @@ def post_vendor_ledger_entry(
     if not vendor:
         raise ValueError("Vendor not found")
 
+    bucket = (
+        ledger_bucket.strip().upper()
+        if ledger_bucket
+        else ("RECEIVABLE" if entry_type in RECEIVABLE_LEDGER_ENTRY_TYPES else "PAYABLE")
+    )
+
     prev = db.scalar(
         select(VendorLedger)
         .where(VendorLedger.tenant_id == tenant_id, VendorLedger.vendor_id == vendor_id)
@@ -132,6 +152,7 @@ def post_vendor_ledger_entry(
         vendor_id=vendor_id,
         entry_date=entry_date,
         entry_type=entry_type,
+        ledger_bucket=bucket,
         reference_type=reference_type,
         reference_id=reference_id,
         trip_id=trip_id,
@@ -185,7 +206,7 @@ def ensure_central_ops_checklist(db: Session, *, tenant_id: str, trip: Trip, ver
 
 
 def materialize_expense_obligations(db: Session, *, expense: TripExpense, verifier_user_id: str) -> FinancialObligation | None:
-    """Called when Central Ops marks an expense APPROVED."""
+    """Called when Central Ops marks an expense APPROVED. Enforces single-obligation idempotency."""
     approved_amt = q2(expense.approved_amount if expense.approved_amount is not None else expense.amount)
     if approved_amt <= Decimal("0.00"):
         return None
@@ -203,6 +224,13 @@ def materialize_expense_obligations(db: Session, *, expense: TripExpense, verifi
     paid_by = expense.paid_by_type
     liable = expense.responsible_party
     company_names = ("NINJACART", "COMPANY")
+    snapshot = {
+        "expense_code": expense.expense_code,
+        "category_id": expense.category_id,
+        "paid_by_type": paid_by,
+        "responsible_party": liable,
+        "receipt_url": expense.receipt_url,
+    }
 
     if paid_by == "VENDOR" and liable == "VENDOR":
         expense.settlement_status = "NOT_APPLICABLE"
@@ -230,6 +258,8 @@ def materialize_expense_obligations(db: Session, *, expense: TripExpense, verifi
             amount_settled=Decimal("0.00"),
             outstanding_amount=approved_amt,
             status="OPEN",
+            verification_status="VERIFIED",
+            source_snapshot_json=snapshot,
         )
         db.add(obl)
         db.flush()
@@ -268,6 +298,8 @@ def materialize_expense_obligations(db: Session, *, expense: TripExpense, verifi
             amount_settled=Decimal("0.00"),
             outstanding_amount=approved_amt,
             status="OPEN",
+            verification_status="VERIFIED",
+            source_snapshot_json=snapshot,
         )
         db.add(obl)
         db.flush()
@@ -277,13 +309,14 @@ def materialize_expense_obligations(db: Session, *, expense: TripExpense, verifi
             vendor_id=expense.vendor_id,
             entry_date=expense.expense_date,
             entry_type="APPROVED_TRIP_EXPENSE",
+            ledger_bucket="PAYABLE",
             reference_type="TRIP_EXPENSE",
             reference_id=expense.id,
             trip_id=expense.trip_id,
             truck_id=expense.truck_id,
             team_id=expense.team_id,
             credit_amount=approved_amt,
-            description=f"Approved trip expense {expense.expense_code}: {expense.description}",
+            description=f"Approved vendor-funded expense {expense.expense_code}: {expense.description}",
             created_by=verifier_user_id,
         )
         expense.settlement_status = "QUEUED_FOR_SETTLEMENT"
@@ -308,6 +341,8 @@ def materialize_expense_obligations(db: Session, *, expense: TripExpense, verifi
             amount_settled=approved_amt,
             outstanding_amount=Decimal("0.00"),
             status="SETTLED",
+            verification_status="VERIFIED",
+            source_snapshot_json=snapshot,
         )
         db.add(obl)
         expense.settlement_status = "SETTLED"
@@ -332,6 +367,8 @@ def materialize_expense_obligations(db: Session, *, expense: TripExpense, verifi
             amount_settled=Decimal("0.00"),
             outstanding_amount=approved_amt,
             status="OPEN",
+            verification_status="VERIFIED",
+            source_snapshot_json=snapshot,
         )
         db.add(obl)
         db.flush()
@@ -341,6 +378,7 @@ def materialize_expense_obligations(db: Session, *, expense: TripExpense, verifi
             vendor_id=expense.vendor_id,
             entry_date=expense.expense_date,
             entry_type="DEBIT_NOTE",
+            ledger_bucket="RECEIVABLE",
             reference_type="TRIP_EXPENSE",
             reference_id=expense.id,
             trip_id=expense.trip_id,
@@ -353,7 +391,6 @@ def materialize_expense_obligations(db: Session, *, expense: TripExpense, verifi
         expense.settlement_status = "QUEUED_FOR_SETTLEMENT"
         return obl
 
-    # Other configurable liability parties (CUSTOMER, EMPLOYEE, DRIVER, custom party codes)
     if paid_by == liable:
         expense.settlement_status = "NOT_APPLICABLE"
         return None
@@ -382,6 +419,8 @@ def materialize_expense_obligations(db: Session, *, expense: TripExpense, verifi
         amount_settled=Decimal("0.00"),
         outstanding_amount=approved_amt,
         status="OPEN",
+        verification_status="VERIFIED",
+        source_snapshot_json=snapshot,
     )
     db.add(obl)
     expense.settlement_status = "QUEUED_FOR_SETTLEMENT"
@@ -415,6 +454,12 @@ def allocate_payment_to_obligations(
         obl = db.get(FinancialObligation, obligation_id)
         if not obl or obl.tenant_id != payment.tenant_id:
             raise ValueError(f"Obligation {obligation_id} not found")
+        if payment.direction in ("PAYABLE", "RECEIVABLE") and payment.direction != obl.direction:
+            raise ValueError(
+                f"Gross separation blocked: cannot allocate {payment.direction} payment {payment.payment_code} to {obl.direction} obligation {obl.obligation_code}"
+            )
+        if obl.status == "REVERSED":
+            raise ValueError(f"Cannot allocate to reversed obligation {obl.obligation_code}")
         if amt > Decimal(obl.outstanding_amount):
             raise ValueError(
                 f"Over-allocation blocked for {obl.obligation_code}: {amt} exceeds outstanding {obl.outstanding_amount}"
@@ -450,25 +495,60 @@ def allocate_payment_to_obligations(
                 claim.settled_amount = obl.amount_settled
                 claim.status = obl.status
 
+        target_vendor_id = payment.linked_vendor_id or (obl.vendor_id if obl.party_type == "VENDOR" else None)
+        if target_vendor_id and not payment.is_advance:
+            if payment.direction == "PAYABLE":
+                post_vendor_ledger_entry(
+                    db,
+                    tenant_id=payment.tenant_id,
+                    vendor_id=target_vendor_id,
+                    entry_date=payment.payment_date,
+                    entry_type="PAYMENT_MADE",
+                    ledger_bucket="PAYABLE",
+                    reference_type="PAYMENT",
+                    reference_id=payment.id,
+                    trip_id=obl.trip_id or payment.linked_trip_id,
+                    truck_id=obl.truck_id,
+                    debit_amount=amt,
+                    description=f"Payment {payment.payment_code} allocated to {obl.obligation_code} (UTR: {payment.utr_number or 'N/A'})",
+                    created_by=allocated_by,
+                )
+            elif payment.direction == "RECEIVABLE":
+                post_vendor_ledger_entry(
+                    db,
+                    tenant_id=payment.tenant_id,
+                    vendor_id=target_vendor_id,
+                    entry_date=payment.payment_date,
+                    entry_type="RECEIPT_RECEIVED",
+                    ledger_bucket="RECEIVABLE",
+                    reference_type="PAYMENT",
+                    reference_id=payment.id,
+                    trip_id=obl.trip_id or payment.linked_trip_id,
+                    truck_id=obl.truck_id,
+                    credit_amount=amt,
+                    description=f"Receipt {payment.payment_code} allocated to {obl.obligation_code} (UTR: {payment.utr_number or 'N/A'})",
+                    created_by=allocated_by,
+                )
+
     payment.allocated_amount = q2(Decimal(payment.allocated_amount) + total_requested)
     payment.unallocated_amount = q2(Decimal(payment.amount) - Decimal(payment.allocated_amount))
     payment.status = "ALLOCATED" if payment.unallocated_amount == Decimal("0.00") else "PARTIALLY_ALLOCATED"
 
-    if payment.linked_vendor_id and payment.direction == "PAYABLE":
-        post_vendor_ledger_entry(
-            db,
-            tenant_id=payment.tenant_id,
-            vendor_id=payment.linked_vendor_id,
-            entry_date=payment.payment_date,
-            entry_type="PAYMENT_MADE" if not payment.is_advance else "ADVANCE_ISSUED",
-            reference_type="PAYMENT",
-            reference_id=payment.id,
-            trip_id=payment.linked_trip_id,
-            debit_amount=total_requested,
-            description=f"Payment {payment.payment_code} allocated (UTR: {payment.utr_number or 'N/A'})",
-            created_by=allocated_by,
-        )
-
+    record_audit_log(
+        db,
+        tenant_id=payment.tenant_id,
+        actor_user_id=allocated_by,
+        actor_role=None,
+        action="PAYMENT_ALLOCATE",
+        entity_type="PAYMENT",
+        entity_id=payment.id,
+        new_values={
+            "payment_code": payment.payment_code,
+            "total_allocated_now": str(total_requested),
+            "unallocated_amount": str(payment.unallocated_amount),
+            "obligations": [{"obligation_id": oid, "amount": str(q2(a))} for oid, a in allocations],
+        },
+    )
     db.flush()
     return created_allocs
 
@@ -510,6 +590,13 @@ def reverse_payment(
                     )
                     col.status = "PENDING" if col.collected_amount == Decimal("0.00") else "PARTIALLY_COLLECTED"
 
+            if obl.source_entity_type == "TRIP_EXPENSE":
+                claim = db.scalar(select(EmployeeReimbursement).where(EmployeeReimbursement.obligation_id == obl.id))
+                if claim:
+                    claim.settled_amount = obl.amount_settled
+                    claim.status = obl.status
+
+    prev_status = original_payment.status
     original_payment.status = "REVERSED"
     counter_payment = Payment(
         tenant_id=original_payment.tenant_id,
@@ -538,19 +625,42 @@ def reverse_payment(
     )
     db.add(counter_payment)
 
-    if original_payment.linked_vendor_id and Decimal(original_payment.allocated_amount) > Decimal("0.00"):
-        post_vendor_ledger_entry(
-            db,
-            tenant_id=original_payment.tenant_id,
-            vendor_id=original_payment.linked_vendor_id,
-            entry_date=date.today(),
-            entry_type="REVERSAL",
-            reference_type="PAYMENT",
-            reference_id=counter_payment.id,
-            credit_amount=Decimal(original_payment.allocated_amount),
-            description=f"Reversal of payment {original_payment.payment_code}: {reason}",
-            created_by=reversed_by,
-        )
+    reversal_amt = (
+        Decimal(original_payment.amount)
+        if (original_payment.is_advance and prev_status != "PENDING_APPROVAL")
+        else Decimal(original_payment.allocated_amount)
+    )
+    if original_payment.linked_vendor_id and reversal_amt > Decimal("0.00"):
+        if original_payment.direction == "RECEIVABLE":
+            post_vendor_ledger_entry(
+                db,
+                tenant_id=original_payment.tenant_id,
+                vendor_id=original_payment.linked_vendor_id,
+                entry_date=date.today(),
+                entry_type="REVERSAL",
+                ledger_bucket="RECEIVABLE",
+                reference_type="PAYMENT",
+                reference_id=counter_payment.id,
+                trip_id=original_payment.linked_trip_id,
+                debit_amount=reversal_amt,
+                description=f"Reversal of receipt {original_payment.payment_code}: {reason}",
+                created_by=reversed_by,
+            )
+        else:
+            post_vendor_ledger_entry(
+                db,
+                tenant_id=original_payment.tenant_id,
+                vendor_id=original_payment.linked_vendor_id,
+                entry_date=date.today(),
+                entry_type="REVERSAL",
+                ledger_bucket="PAYABLE",
+                reference_type="PAYMENT",
+                reference_id=counter_payment.id,
+                trip_id=original_payment.linked_trip_id,
+                credit_amount=reversal_amt,
+                description=f"Reversal of payment {original_payment.payment_code}: {reason}",
+                created_by=reversed_by,
+            )
 
     record_audit_log(
         db,
@@ -560,7 +670,7 @@ def reverse_payment(
         action="REVERSE",
         entity_type="PAYMENT",
         entity_id=original_payment.id,
-        old_values={"status": "POSTED", "amount": str(original_payment.amount)},
+        old_values={"status": prev_status, "amount": str(original_payment.amount)},
         new_values={"status": "REVERSED", "counter_payment_code": counter_payment.payment_code},
         reason=reason,
     )

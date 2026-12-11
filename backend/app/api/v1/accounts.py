@@ -7,11 +7,12 @@ from sqlalchemy.orm import Session
 
 from app.core.security import CurrentUser, require_permission
 from app.db.session import get_db
-from app.models.finance import Collection, FinancialObligation, Payment, PaymentMode, Reconciliation
+from app.models.finance import Collection, FinancialObligation, Payment, PaymentAllocation, PaymentMode, Reconciliation
 from app.models.fleet import Customer, Driver, Vendor
 from app.models.tenant import Employee
 from app.models.trip import Trip
 from app.services.calculation_engine import q2
+from app.services.commercial_accounting import create_obligation_adjustment
 from app.services.workflow_engine import (
     allocate_payment_to_obligations,
     close_trip_financially,
@@ -60,6 +61,12 @@ class ReverseRequest(BaseModel):
     reason: str
 
 
+class ObligationAdjustmentRequest(BaseModel):
+    adjustment_type: str  # ADDITIONAL_CHARGE, CREDIT_OR_WAIVER
+    amount: Decimal = Field(gt=0)
+    reason: str
+
+
 class CollectionExceptionRequest(BaseModel):
     reason: str
 
@@ -68,18 +75,29 @@ class CollectionExceptionRequest(BaseModel):
 def get_accounts_queue(
     queue_type: str,
     status: str | None = None,
+    vendor_id: str | None = None,
     user: CurrentUser = Depends(require_permission("accounts.payment.create")),
     db: Session = Depends(get_db),
 ) -> list[dict]:
-    if queue_type not in ("VENDOR_PAYABLE", "VENDOR_RECEIVABLE", "REIMBURSEMENT", "CUSTOMER_RECEIVABLE", "COMPANY_EXPENSE"):
+    if queue_type not in (
+        "VENDOR_PAYABLE",
+        "VENDOR_RECEIVABLE",
+        "REIMBURSEMENT",
+        "CUSTOMER_RECEIVABLE",
+        "COMPANY_EXPENSE",
+        "OTHER_RECEIVABLE",
+    ):
         raise HTTPException(status_code=422, detail="Invalid queue_type")
 
     stmt = select(FinancialObligation).where(
         FinancialObligation.tenant_id == user.tenant_id,
         FinancialObligation.queue_type == queue_type,
+        FinancialObligation.status != "REVERSED",
     )
     if status:
         stmt = stmt.where(FinancialObligation.status == status)
+    if vendor_id:
+        stmt = stmt.where(FinancialObligation.vendor_id == vendor_id)
     obls = db.scalars(stmt.order_by(FinancialObligation.created_at.desc())).all()
     if not obls:
         return []
@@ -122,35 +140,96 @@ def get_accounts_queue(
             return drivers[o.driver_id]
         return o.party_type
 
-    return [
-        {
-            "id": o.id,
-            "obligation_code": o.obligation_code,
-            "queue_type": o.queue_type,
-            "obligation_type": o.obligation_type,
-            "direction": o.direction,
-            "party_type": o.party_type,
-            "party_name": _party_name(o),
-            "trip_id": o.trip_id,
-            "trip_code": trips.get(o.trip_id) if o.trip_id else None,
-            "amount_due": float(o.amount_due),
-            "amount_settled": float(o.amount_settled),
-            "outstanding_amount": float(o.outstanding_amount),
-            "status": o.status,
-            "created_at": o.created_at.isoformat(),
-        }
-        for o in obls
-    ]
+    today = date.today()
+    out = []
+    for o in obls:
+        ref_date = o.due_date or o.created_at.date()
+        age_days = max(0, (today - ref_date).days) if float(o.outstanding_amount) > 0 else 0
+        out.append(
+            {
+                "id": o.id,
+                "obligation_code": o.obligation_code,
+                "queue_type": o.queue_type,
+                "obligation_type": o.obligation_type,
+                "direction": o.direction,
+                "party_type": o.party_type,
+                "party_name": _party_name(o),
+                "vendor_id": o.vendor_id,
+                "trip_id": o.trip_id,
+                "trip_code": trips.get(o.trip_id) if o.trip_id else None,
+                "amount_due": float(o.amount_due),
+                "amount_settled": float(o.amount_settled),
+                "outstanding_amount": float(o.outstanding_amount),
+                "due_date": o.due_date.isoformat() if o.due_date else None,
+                "ageing_days": age_days,
+                "status": o.status,
+                "verification_status": o.verification_status,
+                "adjusted_from_obligation_id": o.adjusted_from_obligation_id,
+                "created_at": o.created_at.isoformat(),
+            }
+        )
+    return out
+
+
+@router.get("/accounts/vendor-gross-summary")
+def vendor_gross_summary(
+    user: CurrentUser = Depends(require_permission("accounts.payment.create")),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    """Return gross receivables and gross payables per vendor separately without silent netting."""
+    vendors = db.scalars(select(Vendor).where(Vendor.tenant_id == user.tenant_id).order_by(Vendor.business_name)).all()
+    if not vendors:
+        return []
+    obls = db.scalars(
+        select(FinancialObligation).where(
+            FinancialObligation.tenant_id == user.tenant_id,
+            FinancialObligation.vendor_id.is_not(None),
+            FinancialObligation.status != "REVERSED",
+        )
+    ).all()
+    pays = db.scalars(
+        select(Payment).where(
+            Payment.tenant_id == user.tenant_id,
+            Payment.linked_vendor_id.is_not(None),
+            Payment.status.notin_(["REVERSED", "CANCELLED", "DRAFT"]),
+        )
+    ).all()
+
+    out = []
+    for v in vendors:
+        v_obls = [o for o in obls if o.vendor_id == v.id]
+        v_pays = [p for p in pays if p.linked_vendor_id == v.id]
+        recv_out = q2(sum((Decimal(o.outstanding_amount) for o in v_obls if o.direction == "RECEIVABLE"), Decimal("0.00")))
+        pay_out = q2(sum((Decimal(o.outstanding_amount) for o in v_obls if o.direction == "PAYABLE"), Decimal("0.00")))
+        recv_adv = q2(sum((Decimal(p.unallocated_amount) for p in v_pays if p.direction == "RECEIVABLE"), Decimal("0.00")))
+        pay_adv = q2(sum((Decimal(p.unallocated_amount) for p in v_pays if p.direction == "PAYABLE"), Decimal("0.00")))
+        out.append(
+            {
+                "vendor_id": v.id,
+                "vendor_code": v.vendor_code,
+                "business_name": v.business_name,
+                "gross_receivable_outstanding": float(recv_out),
+                "gross_payable_outstanding": float(pay_out),
+                "unallocated_receivable_advances": float(recv_adv),
+                "unallocated_payable_advances": float(pay_adv),
+            }
+        )
+    return out
 
 
 @router.get("/payments")
 def list_payments(
+    vendor_id: str | None = None,
+    direction: str | None = None,
     user: CurrentUser = Depends(require_permission("accounts.payment.create")),
     db: Session = Depends(get_db),
 ) -> list[dict]:
-    rows = db.scalars(
-        select(Payment).where(Payment.tenant_id == user.tenant_id).order_by(Payment.payment_date.desc(), Payment.created_at.desc())
-    ).all()
+    stmt = select(Payment).where(Payment.tenant_id == user.tenant_id)
+    if vendor_id:
+        stmt = stmt.where(Payment.linked_vendor_id == vendor_id)
+    if direction:
+        stmt = stmt.where(Payment.direction == direction)
+    rows = db.scalars(stmt.order_by(Payment.payment_date.desc(), Payment.created_at.desc())).all()
     if not rows:
         return []
     mode_ids = list({p.payment_mode_id for p in rows if p.payment_mode_id})
@@ -158,6 +237,26 @@ def list_payments(
         {m.id: m.mode_name for m in db.scalars(select(PaymentMode).where(PaymentMode.tenant_id == user.tenant_id, PaymentMode.id.in_(mode_ids))).all()}
         if mode_ids else {}
     )
+    pay_ids = [p.id for p in rows]
+    allocs = db.scalars(select(PaymentAllocation).where(PaymentAllocation.payment_id.in_(pay_ids))).all()
+    obl_ids = list({a.obligation_id for a in allocs})
+    obls = (
+        {o.id: o for o in db.scalars(select(FinancialObligation).where(FinancialObligation.id.in_(obl_ids))).all()}
+        if obl_ids else {}
+    )
+    allocs_by_pay: dict[str, list[dict]] = {}
+    for a in allocs:
+        obl = obls.get(a.obligation_id)
+        allocs_by_pay.setdefault(a.payment_id, []).append(
+            {
+                "id": a.id,
+                "obligation_id": a.obligation_id,
+                "obligation_code": obl.obligation_code if obl else None,
+                "trip_id": obl.trip_id if obl else None,
+                "allocated_amount": float(a.allocated_amount),
+                "is_reversed": a.is_reversed,
+            }
+        )
     return [
         {
             "id": p.id,
@@ -166,6 +265,8 @@ def list_payments(
             "direction": p.direction,
             "payer_type": p.payer_type,
             "recipient_type": p.recipient_type,
+            "linked_vendor_id": p.linked_vendor_id,
+            "linked_trip_id": p.linked_trip_id,
             "amount": float(p.amount),
             "allocated_amount": float(p.allocated_amount),
             "unallocated_amount": float(p.unallocated_amount),
@@ -177,6 +278,7 @@ def list_payments(
             "reversal_of_payment_id": p.reversal_of_payment_id,
             "processed_by": p.processed_by,
             "approved_by": p.approved_by,
+            "allocations": allocs_by_pay.get(p.id, []),
         }
         for p in rows
     ]
@@ -197,6 +299,12 @@ def create_payment(
     ]):
         raise HTTPException(status_code=422, detail="Golden Rule violation: Payment must reference a trip, vendor, customer, employee, or driver.")
 
+    linked_vendor_id = payload.linked_vendor_id
+    if not linked_vendor_id and payload.linked_trip_id and ("VENDOR" in (payload.payer_type, payload.recipient_type)):
+        tr = db.get(Trip, payload.linked_trip_id)
+        if tr and tr.tenant_id == user.tenant_id:
+            linked_vendor_id = tr.vendor_id
+
     amt = q2(payload.amount)
     pay = Payment(
         tenant_id=user.tenant_id,
@@ -208,7 +316,7 @@ def create_payment(
         recipient_type=payload.recipient_type,
         recipient_id=payload.recipient_id,
         linked_trip_id=payload.linked_trip_id,
-        linked_vendor_id=payload.linked_vendor_id,
+        linked_vendor_id=linked_vendor_id,
         linked_customer_id=payload.linked_customer_id,
         linked_employee_id=payload.linked_employee_id,
         linked_driver_id=payload.linked_driver_id,
@@ -228,7 +336,6 @@ def create_payment(
     db.add(pay)
     db.flush()
 
-    # If advance to vendor is immediately posted/approved later, ledger gets updated on approval/allocation
     record_audit_log(
         db,
         tenant_id=user.tenant_id,
@@ -237,10 +344,16 @@ def create_payment(
         action="CREATE",
         entity_type="PAYMENT",
         entity_id=pay.id,
-        new_values={"payment_code": pay.payment_code, "amount": str(pay.amount), "is_advance": pay.is_advance},
+        new_values={
+            "payment_code": pay.payment_code,
+            "direction": pay.direction,
+            "amount": str(pay.amount),
+            "is_advance": pay.is_advance,
+            "linked_vendor_id": pay.linked_vendor_id,
+        },
     )
     db.commit()
-    return {"id": pay.id, "payment_code": pay.payment_code, "status": pay.status}
+    return {"id": pay.id, "payment_code": pay.payment_code, "status": pay.status, "direction": pay.direction}
 
 
 @router.post("/payments/{payment_id}/approve")
@@ -262,22 +375,48 @@ def approve_payment(
     pay.reconciled_by = user.user_id
     pay.reconciled_at = datetime.now(timezone.utc)
 
-    # Advance to vendor immediately records ADVANCE_ISSUED in vendor ledger (NOT an expense!)
     if pay.is_advance and pay.linked_vendor_id:
-        post_vendor_ledger_entry(
-            db,
-            tenant_id=user.tenant_id,
-            vendor_id=pay.linked_vendor_id,
-            entry_date=pay.payment_date,
-            entry_type="ADVANCE_ISSUED",
-            reference_type="PAYMENT",
-            reference_id=pay.id,
-            trip_id=pay.linked_trip_id,
-            debit_amount=Decimal(pay.amount),
-            description=f"Advance issued ({pay.payment_code}, UTR: {pay.utr_number or 'N/A'})",
-            created_by=user.user_id,
-        )
+        if pay.direction == "PAYABLE":
+            post_vendor_ledger_entry(
+                db,
+                tenant_id=user.tenant_id,
+                vendor_id=pay.linked_vendor_id,
+                entry_date=pay.payment_date,
+                entry_type="ADVANCE_ISSUED",
+                ledger_bucket="PAYABLE",
+                reference_type="PAYMENT",
+                reference_id=pay.id,
+                trip_id=pay.linked_trip_id,
+                debit_amount=Decimal(pay.amount),
+                description=f"Advance issued ({pay.payment_code}, UTR: {pay.utr_number or 'N/A'})",
+                created_by=user.user_id,
+            )
+        elif pay.direction == "RECEIVABLE":
+            post_vendor_ledger_entry(
+                db,
+                tenant_id=user.tenant_id,
+                vendor_id=pay.linked_vendor_id,
+                entry_date=pay.payment_date,
+                entry_type="ADVANCE_RECEIVED",
+                ledger_bucket="RECEIVABLE",
+                reference_type="PAYMENT",
+                reference_id=pay.id,
+                trip_id=pay.linked_trip_id,
+                credit_amount=Decimal(pay.amount),
+                description=f"Unallocated advance received from vendor ({pay.payment_code}, UTR: {pay.utr_number or 'N/A'})",
+                created_by=user.user_id,
+            )
 
+    record_audit_log(
+        db,
+        tenant_id=user.tenant_id,
+        actor_user_id=user.user_id,
+        actor_role=",".join(user.roles),
+        action="APPROVE",
+        entity_type="PAYMENT",
+        entity_id=pay.id,
+        new_values={"status": "POSTED", "payment_code": pay.payment_code},
+    )
     db.commit()
     return {"id": pay.id, "status": pay.status}
 
@@ -343,6 +482,38 @@ def reverse_payment_endpoint(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     db.commit()
     return {"original_status": pay.status, "counter_payment_id": counter.id, "counter_payment_code": counter.payment_code}
+
+
+@router.post("/obligations/{obligation_id}/adjustments", status_code=201)
+def adjust_obligation(
+    obligation_id: str,
+    payload: ObligationAdjustmentRequest,
+    user: CurrentUser = Depends(require_permission("accounts.payment.approve")),
+    db: Session = Depends(get_db),
+) -> dict:
+    obl = db.get(FinancialObligation, obligation_id)
+    if not obl or obl.tenant_id != user.tenant_id:
+        raise HTTPException(status_code=404, detail="Obligation not found")
+    try:
+        adj = create_obligation_adjustment(
+            db,
+            obligation=obl,
+            adjustment_type=payload.adjustment_type,
+            amount=payload.amount,
+            reason=payload.reason,
+            actor_user_id=user.user_id,
+            actor_roles=",".join(user.roles),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    db.commit()
+    return {
+        "adjustment_id": adj.id,
+        "adjustment_code": adj.obligation_code,
+        "target_obligation_id": obl.id,
+        "target_outstanding_amount": float(obl.outstanding_amount),
+        "target_status": obl.status,
+    }
 
 
 @router.get("/collections")
