@@ -29,9 +29,11 @@ class VendorCreate(BaseModel):
     bank_account_no: str | None = None
     bank_ifsc: str | None = None
     bank_name: str | None = None
-    credit_period_days: int = 30
-    tds_rate_pct: Decimal = Decimal("1.00")
+    registered_address: str | None = None
+    credit_period_days: int = Field(default=30, ge=0)
+    tds_rate_pct: Decimal = Field(default=Decimal("1.00"), ge=0, le=100)
     opening_balance: Decimal = Decimal("0.00")
+    payment_terms_default: str | None = None
 
 
 class TruckCreate(BaseModel):
@@ -91,10 +93,13 @@ def list_vendors(
             "business_name": v.business_name,
             "owner_name": v.owner_name,
             "contact_phone": v.contact_phone,
+            "contact_email": v.contact_email,
+            "pan_number": v.pan_number,
             "gstin": v.gstin,
             "credit_period_days": v.credit_period_days,
             "tds_rate_pct": float(v.tds_rate_pct),
             "opening_balance": float(v.opening_balance),
+            "payment_terms_default": v.payment_terms_default,
             "status": v.status,
         }
         for v in vendors
@@ -107,11 +112,46 @@ def create_vendor(
     user: CurrentUser = Depends(require_permission("fleet.truck.manage")),
     db: Session = Depends(get_db),
 ) -> dict:
+    vendor_code = payload.vendor_code.strip().upper()
+    business_name = payload.business_name.strip()
+    contact_phone = payload.contact_phone.strip()
+    if not vendor_code:
+        raise HTTPException(status_code=422, detail="vendor_code is required")
+    if not business_name:
+        raise HTTPException(status_code=422, detail="business_name is required")
+    if not contact_phone:
+        raise HTTPException(status_code=422, detail="contact_phone is required")
+
+    if db.scalar(select(Vendor).where(Vendor.tenant_id == user.tenant_id, Vendor.vendor_code == vendor_code)):
+        raise HTTPException(status_code=409, detail=f"Vendor code {vendor_code} already exists")
+
+    def _opt(val: str | None, upper: bool = False) -> str | None:
+        if not val or not val.strip():
+            return None
+        cleaned = val.strip()
+        return cleaned.upper() if upper else cleaned
+
     vendor = Vendor(
         tenant_id=user.tenant_id,
-        **payload.model_dump(),
+        vendor_code=vendor_code,
+        business_name=business_name,
+        owner_name=_opt(payload.owner_name),
+        contact_phone=contact_phone,
+        contact_email=_opt(payload.contact_email.lower() if payload.contact_email else None),
+        pan_number=_opt(payload.pan_number, upper=True),
+        gstin=_opt(payload.gstin, upper=True),
+        bank_account_name=_opt(payload.bank_account_name),
+        bank_account_no=_opt(payload.bank_account_no),
+        bank_ifsc=_opt(payload.bank_ifsc, upper=True),
+        bank_name=_opt(payload.bank_name),
+        registered_address=_opt(payload.registered_address),
+        credit_period_days=payload.credit_period_days,
+        tds_rate_pct=payload.tds_rate_pct,
+        opening_balance=payload.opening_balance,
+        payment_terms_default=_opt(payload.payment_terms_default, upper=True),
         status="ACTIVE",
         created_by=user.user_id,
+        last_modified_by=user.user_id,
     )
     db.add(vendor)
     db.flush()
@@ -123,10 +163,19 @@ def create_vendor(
         action="CREATE",
         entity_type="VENDOR",
         entity_id=vendor.id,
-        new_values={"vendor_code": vendor.vendor_code, "business_name": vendor.business_name},
+        new_values={
+            "vendor_code": vendor.vendor_code,
+            "business_name": vendor.business_name,
+            "contact_phone": vendor.contact_phone,
+        },
     )
     db.commit()
-    return {"id": vendor.id, "vendor_code": vendor.vendor_code, "status": vendor.status}
+    return {
+        "id": vendor.id,
+        "vendor_code": vendor.vendor_code,
+        "business_name": vendor.business_name,
+        "status": vendor.status,
+    }
 
 
 @router.get("/trucks")
@@ -438,7 +487,6 @@ def create_truck_contract(
     if payload.effective_to and payload.effective_to < payload.effective_from:
         raise HTTPException(status_code=422, detail="effective_to cannot precede effective_from")
 
-    # Supersede any active overlapping contract cleanly for amendments
     active = db.scalars(
         select(TruckContract).where(
             TruckContract.tenant_id == user.tenant_id,
