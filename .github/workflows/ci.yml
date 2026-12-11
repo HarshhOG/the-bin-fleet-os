@@ -109,8 +109,8 @@ jobs:
           node-version: "22"
       - name: Install dependencies
         run: npm install
-      - name: Run frontend session & cache isolation tests
-        run: node --experimental-strip-types --test tests/scopedSession.test.ts
+      - name: Run frontend unit & isolation tests
+        run: node --experimental-strip-types --test tests/scopedSession.test.ts tests/adminHelpers.test.ts
       - name: Production Next.js build
         run: npm run build
       - name: TypeScript typecheck

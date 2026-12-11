@@ -492,7 +492,6 @@ def generate_trip_reconciliation(
         exp.last_modified_by = user.user_id
 
     cats = {c.id: c.category_name for c in db.scalars(select(ExpenseCategory).where(ExpenseCategory.tenant_id == user.tenant_id)).all()}
-    ov_map = {ov.expense_id: ov for ov in payload.expense_overrides}
 
     est_total = Decimal("0.00")
     act_total = Decimal("0.00")
@@ -512,25 +511,21 @@ def generate_trip_reconciliation(
             est_amt = Decimal(revs[0].amount)
 
         actual_revs = [r for r in revs if r.revision_type in ("ACTUAL", "CORRECTION")]
-        if actual_revs:
+        if e.verification_status == "APPROVED":
+            act_amt = Decimal(
+                e.approved_amount
+                if e.approved_amount is not None
+                else (actual_revs[-1].amount if actual_revs else e.amount)
+            )
+        elif actual_revs:
             act_amt = Decimal(actual_revs[-1].amount)
-            paid_by = actual_revs[-1].paid_by_type
-            liable = actual_revs[-1].responsible_party
         elif not e.is_estimated:
             act_amt = Decimal(e.approved_amount if e.approved_amount is not None else e.amount)
-            paid_by = e.paid_by_type
-            liable = e.responsible_party
         else:
             act_amt = Decimal("0.00")
-            paid_by = e.paid_by_type
-            liable = e.responsible_party
 
-        ov = ov_map.get(e.id)
-        if ov and e.verification_status != "APPROVED":
-            if ov.responsible_party is not None:
-                liable = e.responsible_party
-            if ov.paid_by_type is not None and ov.paid_by_type.strip():
-                paid_by = e.paid_by_type
+        paid_by = e.paid_by_type
+        liable = e.responsible_party
 
         est_total += est_amt
         act_total += act_amt
