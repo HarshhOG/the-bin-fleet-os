@@ -59,6 +59,9 @@ def comm_client(tmp_path):
             tenant_id=tid,
             employee_code="EMP-FIN-CHK",
             full_name="Finance Checker",
+            department="Finance",
+            designation="Finance Manager",
+            phone="9800000099",
             email="checker@bin.test",
             team_id=team.id,
         )
