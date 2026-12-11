@@ -132,6 +132,7 @@ def test_expense_category_and_liability_party_independence_and_reconciliation(ad
         trip = Trip(
             tenant_id=boot_a["tenant_id"],
             trip_code="TRP-A-001",
+            trip_type="CUSTOMER_DELIVERY",
             booking_date=date.today(),
             truck_id=tr.id,
             vendor_id=v.id,
@@ -178,6 +179,25 @@ def test_expense_category_and_liability_party_independence_and_reconciliation(ad
     assert rev_resp.status_code == 201, rev_resp.text
     assert rev_resp.json()["responsible_party"] == lp["party_code"]
 
+    # Pre-approval reconciliation can also override liability/payer/category independently
+    rec_pre = c.post(
+        f"/api/v1/trips/{trip_id}/reconciliation",
+        headers=h_a,
+        json={
+            "notes": "Pre-approval reconciliation check",
+            "expense_overrides": [
+                {
+                    "expense_id": exp_id,
+                    "responsible_party": "CUSTOMER",
+                    "paid_by_type": "VENDOR",
+                }
+            ],
+        },
+    )
+    assert rec_pre.status_code == 201, rec_pre.text
+    assert rec_pre.json()["lines"][0]["responsible_party"] == "CUSTOMER"
+    assert rec_pre.json()["lines"][0]["paid_by"] == "VENDOR"
+
     # Central Ops line verification can also select liability / payer / category cleanly
     verify_resp = c.post(
         f"/api/v1/central-ops/expenses/{exp_id}/verify",
@@ -194,7 +214,7 @@ def test_expense_category_and_liability_party_independence_and_reconciliation(ad
     assert verify_resp.json()["responsible_party"] == "COMPANY"
     assert verify_resp.json()["obligation_code"] is not None
 
-    # Trip reconciliation reflects line items & allows overrides before approval
+    # Post-verification reconciliation reflects verified expense values accurately
     rec_resp = c.post(f"/api/v1/trips/{trip_id}/reconciliation", headers=h_a, json={"notes": "Final check"})
     assert rec_resp.status_code == 201, rec_resp.text
     assert rec_resp.json()["actual_expense_total"] == 650.0
